@@ -392,6 +392,10 @@ struct InspectorPane: View {
                         row("Sparse + compressed", fmt(n.logical - n.size), tint: .green,
                             help: "Logical size minus blocks actually allocated. Sparse files — disk images, VM volumes — dominate this on a dev machine; APFS compression is the rest. Not reclaimable space.")
                     }
+                    if n.shared > 0 {
+                        row("Shared with clones", fmt(n.shared), tint: .green,
+                            help: "Part of the size on disk that is shared with another APFS clone (cp -c, Chrome's code_sign_clone copies, copied app bundles). It is counted in Size on disk because the blocks are used, but deleting this alone frees only the rest. Measured for files of 4 MiB and up.")
+                    }
                     if n.isDir {
                         row("Files", fmtCount(n.files))
                         row("Folders", fmtCount(n.dirs))

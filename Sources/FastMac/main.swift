@@ -20,6 +20,7 @@ if args.count >= 2, args[1] == "--bench" {
       files     \(fmtCount(r.files))
       dirs      \(fmtCount(r.dirs))
       errors    \(fmtCount(r.errors))
+      shared    \(fmt(r.root.shared)) of the bytes above are shared with clones
       elapsed   \(String(format: "%.2f", wall))s  (\(fmtCount(Int(Double(r.files)/wall)))/s)
       big(50MB+) \(fmtCount(r.bigFiles.count))
       dup groups \(fmtCount(r.bySize.count))
@@ -202,6 +203,7 @@ if args.count >= 2, args[1] == "--insights-async-check" {
     Task { runChecks("INSIGHTS ASYNC", await InsightsSelfCheck.asyncChecks()) }
     dispatchMain()
 }
+if args.count >= 2, args[1] == "--clone-check" { runChecks("CLONE SIZE", CloneSizeSelfCheck.run()) }
 if args.count >= 2, args[1] == "--agent-observation-check" {
     let sample = AgentObservationProbe.capture()
     print("Observed \(sample.processes.count) readable processes in \(sample.milliseconds) ms; limited=\(sample.limited). No session tracking or actions executed.")
@@ -234,6 +236,7 @@ if args.count >= 2, args[1] == "--checkall" {
     all += AdvancedResourcesSelfCheck.run()
     all += ActivityExportSelfCheck.run()
     all += StorageWatchSelfCheck.run()
+    all += CloneSizeSelfCheck.run()
     runChecks("ALL FEATURE CHECKS", all)
 }
 

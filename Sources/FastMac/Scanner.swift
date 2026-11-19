@@ -284,6 +284,7 @@ final class Scanner: @unchecked Sendable {
         var kids: [FSNode] = []
         var ownBytes: Int64 = 0
         var ownLogical: Int64 = 0
+        var ownShared: Int64 = 0
         var ownFiles = 0
         var newest: TimeInterval = 0
 
@@ -327,6 +328,9 @@ final class Scanner: @unchecked Sendable {
             let logical = Int64(st.st_size)
             let mt = TimeInterval(st.st_mtimespec.tv_sec)
             ownBytes += onDisk; ownLogical += logical; ownFiles += 1
+            if onDisk >= CloneSize.minimumBytes, mode == S_IFREG {
+                ownShared += onDisk - CloneSize.reclaimable(allocated: onDisk, dirfd: dfd, name: name)
+            }
             if mt > newest { newest = mt }
             if onDisk >= bigThreshold {
                 batch.addBig(BigFile(path: full, size: onDisk, mtime: mt))
@@ -341,6 +345,7 @@ final class Scanner: @unchecked Sendable {
         node.children = kids
         node.size = ownBytes          // own files only; children fold in during roll-up
         node.logical = ownLogical
+        node.shared = ownShared
         node.files = ownFiles
         node.mtime = newest
         batch.files += ownFiles
@@ -358,6 +363,7 @@ final class Scanner: @unchecked Sendable {
                 for c in node.children {
                     node.size += c.size
                     node.logical += c.logical
+                    node.shared += c.shared
                     node.files += c.files
                     node.dirs += c.dirs + 1
                     if c.mtime > node.mtime { node.mtime = c.mtime }
