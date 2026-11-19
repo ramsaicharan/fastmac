@@ -502,7 +502,7 @@ enum StorageWatchPolicy {
         let copies = reading.worktreeItems
         let copyBytes = copies.reduce(Int64(0)) { $0 + $1.bytes }
         if copyBytes >= leftoversReportBytes {
-            let tools = Set(copies.compactMap(\.tool)).sorted().joined(separator: " and ")
+            let tools = ListFormatter.localizedString(byJoining: Set(copies.compactMap(\.tool)).sorted())
             out.append(StorageFinding(
                 id: "leftovers-worktrees", kind: .leftovers,
                 title: "\(copies.count) working cop\(copies.count == 1 ? "y" : "ies") left by \(tools)",

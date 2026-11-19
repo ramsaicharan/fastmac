@@ -2,7 +2,7 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased — project leftovers
+## Unreleased — project leftovers and heavy swap
 
 - **Project leftovers.** Storage watch's daily pass now also looks inside code projects for
   what tools leave behind run after run, and Categories lists it as **Project Leftovers**:
@@ -11,8 +11,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
     covers is offered as safe; one git may track needs review.
   - **Frame captures behind finished videos**: `capture/` folders whose film already has a
     rendered file in `renders/`. The render itself is never a candidate.
-  - **Agent working copies** that T3 Code and Codex keep per task, offered for review only,
-    since a copy can hold work that was never pushed.
+  - **Agent working copies** that T3 Code, Codex and Claude Code keep per task, offered for
+    review only, since a copy can hold work that was never pushed. Claude Code's live inside
+    the project, in `.claude/worktrees/`; on one machine 64 of them held 10 GB.
 
   The popup shows a card from 1 GB and asks for attention from 5 GB; both open Categories,
   where each folder is reviewed before it moves to the Trash. The pass looks for git projects
@@ -20,6 +21,12 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   folder, measures only what it reports, and stops after 15 seconds (about 0.4 s across 96
   projects on the machine it was written for). It runs only while FastMac is open, like the
   rest of storage watch, and never sends a notification.
+
+- **Heavy swap.** Mac Health now recommends inspecting memory when swap in use reaches half
+  of installed RAM (and at least 2 GB), and marks it urgent at the full amount. A small Mac
+  can page to disk constantly while macOS still reports normal pressure, so this is measured
+  against RAM rather than inferred from pressure. It adds a recommendation only and leaves the
+  overall health verdict to macOS pressure, storage and thermal state, as before.
 
 ## 2.1.0 — storage watch
 

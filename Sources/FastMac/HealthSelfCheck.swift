@@ -29,6 +29,29 @@ enum HealthSelfCheck {
         warning.memoryPressure = .warning
         check("warning OS pressure recommends review", warning.status == .attention)
 
+        // Heavy swap: a small Mac paging constantly can still read "normal" pressure.
+        func swapping(total: Int64, swap: Int64) -> HealthSample {
+            var sample = healthy
+            sample.memory = MemorySample(total: total, app: total / 2, wired: total / 8, compressor: total / 8, free: gb, swapUsed: swap)
+            return sample
+        }
+        func heavySwap(_ sample: HealthSample) -> HealthRecommendation? {
+            HealthRecommendations.make(sample: sample).first { $0.id == "heavy-swap" }
+        }
+        check("swap at a quarter of RAM raises nothing", heavySwap(healthy) == nil && healthy.swapLoad == .comfortable)
+        let busy = swapping(total: 8 * gb, swap: Int64(4.8 * Double(gb)))
+        check("swap above half of RAM recommends inspecting memory",
+              busy.swapLoad == .attention && heavySwap(busy)?.destination == .memory && heavySwap(busy)?.urgency == .attention)
+        check("heavy swap alone does not claim OS pressure or change the verdict", busy.memoryStatus == .comfortable && busy.status == .comfortable)
+        check("swap beyond all of RAM is urgent", swapping(total: 8 * gb, swap: 9 * gb).swapLoad == .critical
+              && heavySwap(swapping(total: 8 * gb, swap: 9 * gb))?.urgency == .critical)
+        check("under 2 GB of swap is never reported, however small the RAM", swapping(total: 2 * gb, swap: Int64(1.9 * Double(gb))).swapLoad == .comfortable)
+        check("a large Mac with modest swap is left alone", swapping(total: 64 * gb, swap: 20 * gb).swapLoad == .comfortable)
+        var noSwapReading = busy
+        noSwapReading.swapAvailable = false
+        check("an unavailable swap reading is unknown, not a problem", noSwapReading.swapLoad == .unknown && heavySwap(noSwapReading) == nil)
+        check("the swap recommendation states the measured figure", heavySwap(busy)?.detail.contains("60%") == true)
+
         var disk = healthy
         disk.diskFree = 4 * gb
         check("under 5 GB is urgent storage headroom", disk.storageStatus == .critical)

@@ -43,6 +43,10 @@ enum ProjectLeftoversSelfCheck {
         dir(deep + "/.git"); for r in ["r1", "r2", "r3", "r4"] { dir(deep + "/reports/" + r); file(deep + "/reports/\(r)/x.html") }
         // An agent's working copy.
         dir("/.t3/worktrees/Game/t3-1234"); file("/.t3/worktrees/Game/t3-1234/.git"); file("/.t3/worktrees/Game/t3-1234/main.ts")
+        // Claude Code's copies live inside the project, one per task; a stray folder without .git is not one.
+        dir(game + "/.claude/worktrees/task-a"); file(game + "/.claude/worktrees/task-a/.git"); file(game + "/.claude/worktrees/task-a/main.ts")
+        dir(game + "/.claude/worktrees/task-b"); file(game + "/.claude/worktrees/task-b/.git"); file(game + "/.claude/worktrees/task-b/main.ts")
+        dir(game + "/.claude/worktrees/notes"); file(game + "/.claude/worktrees/notes/todo.md")
 
         let reading = ProjectLeftovers.read(home: home, roots: [home + "/code"], now: now, minimumBytes: 1)
         let paths = Set(reading.items.map { String($0.path.dropFirst(home.count)) })
@@ -55,9 +59,17 @@ enum ProjectLeftoversSelfCheck {
         check(!paths.contains { $0.hasPrefix(deep) }, "the walk stops at its depth limit")
         check(reading.items.first { $0.path.hasSuffix("/audit/run1") }?.ignored == true, "a folder the project ignores is marked so")
         check(reading.items.first { $0.path.hasSuffix("/output/pass1") }?.ignored == false, "a folder git may track is not")
-        let copy = reading.items.first { $0.kind == .agentWorktree }
+        let copy = reading.items.first { $0.kind == .agentWorktree && $0.tool == "T3 Code" }
         check(copy?.project == "Game" && copy?.tool == "T3 Code", "an agent's working copy is found and named")
         check(reading.projectsSeen == 1, "one project seen (nested and too-deep ones skipped)")
+        let claudeCopies = reading.items.filter { $0.tool == "Claude Code" }
+        check(Set(claudeCopies.map { String($0.path.dropFirst(home.count)) })
+              == [game + "/.claude/worktrees/task-a", game + "/.claude/worktrees/task-b"],
+              "every Claude Code working copy inside a project is found, and a folder without .git is not")
+        check(claudeCopies.allSatisfy { $0.kind == .agentWorktree && $0.project == "Game" }, "Claude Code copies are named for their project")
+        check(reading.worktreeItems.count == 3, "T3 Code and Claude Code copies are listed together")
+        check(ProjectLeftovers.projectItems(home + game, now: now, minimumBytes: 1, deadline: .distantPast)
+                .allSatisfy { $0.tool != "Claude Code" }, "no copy is measured once the time limit has passed")
 
         let group = ProjectLeftovers.categoryGroup(reading, elapsed: 0)
         check(group.findings.first { $0.id.hasSuffix("/audit/run1") }?.tier == "safe", "an ignored old run is offered as safe")
@@ -81,6 +93,12 @@ enum ProjectLeftoversSelfCheck {
         check(runs?.action == .open(.categories), "runs open Categories for review, never a one-click delete")
         check(big.first { $0.id == "leftovers-worktrees" }?.urgency == .comfortable, "3 GB of working copies is shown quietly")
         check(big.allSatisfy { !StorageWatchPolicy.notifiable($0, previouslyNotified: nil) }, "leftovers never send a notification")
+        var mixed = item(.agentWorktree, 2 * gb); mixed.tool = "Claude Code"
+        var codex = item(.agentWorktree, 2 * gb); codex.tool = "Codex"
+        let named = StorageWatchPolicy.leftovers(.init(items: [mixed, codex, item(.agentWorktree, 2 * gb)]))
+            .first { $0.id == "leftovers-worktrees" }?.title ?? ""
+        check(["Claude Code", "Codex", "T3 Code"].allSatisfy(named.contains) && named.hasPrefix("3 working copies"),
+              "the tools behind the copies are all named, not just two")
 
         // A state file written before leftovers existed still loads.
         let old = #"{"version":1,"trend":{"points":[]},"caches":{},"apps":{},"notified":{}}"#

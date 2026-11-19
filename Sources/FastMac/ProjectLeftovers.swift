@@ -25,8 +25,11 @@ enum ProjectLeftovers {
     /// Where code usually lives, relative to the home folder.
     static let codeRoots = ["/Documents", "/Developer", "/Projects", "/Code", "/code", "/src", "/repos", "/GitHub", "/Sites"]
     static let maxDepth = 4
-    /// Agent tools that keep one full working copy of a repository per task.
+    /// Agent tools that keep one full working copy of a repository per task, in a folder of their own.
     static let agentWorktreeRoots: [(path: String, tool: String)] = [("/.t3/worktrees", "T3 Code"), ("/.codex/worktrees", "Codex")]
+    /// Claude Code keeps its copies inside the project instead: `<project>/.claude/worktrees/<task>`.
+    static let projectWorktreeFolder = "/.claude/worktrees"
+    static let projectWorktreeTool = "Claude Code"
     private static let skipNames: Set<String> = ["node_modules", "Library", "dist", "build", "target", "vendor", "venv", "Pods", "DerivedData"]
     private static let videoExtensions: Set<String> = ["mp4", "mov", "webm", "m4v"]
 
@@ -71,7 +74,8 @@ enum ProjectLeftovers {
                 let (dir, depth) = queue.removeFirst()
                 if fm.fileExists(atPath: dir + "/.git") {
                     reading.projectsSeen += 1
-                    reading.items += projectItems(dir, now: now, minimumBytes: minimumBytes)
+                    reading.items += projectItems(dir, now: now, minimumBytes: minimumBytes, deadline: t0.addingTimeInterval(timeBudget))
+                    if Date().timeIntervalSince(t0) > timeBudget { reading.truncated = true }
                     continue                                      // never descend into a project
                 }
                 guard depth < maxDepth, let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
@@ -89,12 +93,10 @@ enum ProjectLeftovers {
                 guard let copies = try? fm.contentsOfDirectory(atPath: base + "/" + repo) else { continue }
                 for copy in copies.sorted() where !copy.hasPrefix(".") {
                     if Date().timeIntervalSince(t0) > timeBudget { reading.truncated = true; break }
-                    let path = base + "/" + repo + "/" + copy
-                    guard isRealDirectory(path), fm.fileExists(atPath: path + "/.git") else { continue }
-                    let bytes = Analysis.sizeOf(path)
-                    guard bytes >= minimumBytes else { continue }
-                    reading.items.append(Item(path: path, kind: .agentWorktree, project: repo, bytes: bytes,
-                                              ageDays: ageDays(path, now: now), ignored: false, tool: root.tool))
+                    if let item = worktreeItem(base + "/" + repo + "/" + copy, project: repo, tool: root.tool,
+                                               now: now, minimumBytes: minimumBytes) {
+                        reading.items.append(item)
+                    }
                 }
             }
         }
@@ -102,8 +104,19 @@ enum ProjectLeftovers {
         return reading
     }
 
-    /// Run folders beyond the newest `keepRuns`, and captures whose video is finished.
-    static func projectItems(_ project: String, now: Date, minimumBytes: Int64 = ProjectLeftovers.minimumBytes) -> [Item] {
+    /// A full working copy of a repository, if `path` is one big enough to report.
+    private static func worktreeItem(_ path: String, project: String, tool: String, now: Date, minimumBytes: Int64) -> Item? {
+        guard isRealDirectory(path), FileManager.default.fileExists(atPath: path + "/.git") else { return nil }
+        let bytes = Analysis.sizeOf(path)
+        guard bytes >= minimumBytes else { return nil }
+        return Item(path: path, kind: .agentWorktree, project: project, bytes: bytes,
+                    ageDays: ageDays(path, now: now), ignored: false, tool: tool)
+    }
+
+    /// Run folders beyond the newest `keepRuns`, captures whose video is finished, and the
+    /// working copies Claude Code keeps inside the project. Stops measuring at `deadline`.
+    static func projectItems(_ project: String, now: Date, minimumBytes: Int64 = ProjectLeftovers.minimumBytes,
+                             deadline: Date = .distantFuture) -> [Item] {
         let fm = FileManager.default
         let name = (project as NSString).lastPathComponent
         let ignoreRules = gitignoreRules(project)
@@ -128,6 +141,16 @@ enum ProjectLeftovers {
                 guard bytes >= minimumBytes else { continue }
                 items.append(Item(path: run, kind: .oldRun, project: name, bytes: bytes,
                                   ageDays: ageDays(run, now: now), ignored: ignored))
+            }
+        }
+        let copies = project + projectWorktreeFolder
+        if isRealDirectory(copies), let tasks = try? fm.contentsOfDirectory(atPath: copies) {
+            for task in tasks.sorted() where !task.hasPrefix(".") {
+                guard Date() < deadline else { break }
+                if let item = worktreeItem(copies + "/" + task, project: name, tool: projectWorktreeTool,
+                                           now: now, minimumBytes: minimumBytes) {
+                    items.append(item)
+                }
             }
         }
         return items

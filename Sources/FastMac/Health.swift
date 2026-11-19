@@ -71,6 +71,19 @@ struct HealthSample {
         return .comfortable
     }
 
+    static let swapReportFloor: Int64 = 2 * 1_073_741_824
+
+    /// How far demand has outgrown RAM: swap in use against installed memory. At half of
+    /// RAM, apps are regularly waiting on the disk; at all of it, the Mac is thrashing.
+    /// This feeds a recommendation only, never `status`: swap that merely exists is not
+    /// pressure, and macOS can read "normal" while a small Mac pages constantly.
+    var swapLoad: HealthStatus {
+        guard swapAvailable, memoryAvailable, memory.total > 0 else { return .unknown }
+        guard memory.swapUsed >= Self.swapReportFloor else { return .comfortable }
+        let share = Double(memory.swapUsed) / Double(memory.total)
+        return share >= 1 ? .critical : share >= 0.5 ? .attention : .comfortable
+    }
+
     var thermalTitle: String {
         switch thermalState {
         case .nominal: "Normal"
@@ -202,6 +215,14 @@ enum HealthRecommendations {
                 detail: "macOS reports \(sample.memoryPressure.title.lowercased()) pressure. Inspect memory use, then close apps or model sessions you no longer need.",
                 buttonTitle: "Inspect memory", icon: "memorychip", destination: .memory,
                 urgency: sample.memoryStatus))
+        }
+        if let sample, sample.swapLoad == .attention || sample.swapLoad == .critical {
+            let share = Int((Double(sample.memory.swapUsed) / Double(sample.memory.total) * 100).rounded())
+            result.append(HealthRecommendation(
+                id: "heavy-swap", title: "Memory demand is beyond your RAM",
+                detail: "\(fmt(sample.memory.swapUsed)) is swapped to disk, \(share)% of this Mac’s \(fmt(sample.memory.total)). Apps are waiting on the disk. Close apps and agent sessions you no longer need; a restart clears swap.",
+                buttonTitle: "See what holds memory", icon: "arrow.left.arrow.right", destination: .memory,
+                urgency: sample.swapLoad))
         }
         if let sample, sample.thermalStatus == .attention || sample.thermalStatus == .critical {
             result.append(HealthRecommendation(
