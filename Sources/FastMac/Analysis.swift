@@ -147,23 +147,30 @@ struct OrphanData: Identifiable, Hashable {
 enum Analysis {
     static let home = NSHomeDirectory()
 
-    static func sizesOf(_ path: String, excluding excluded: [String] = [])
-        -> (allocated: Int64, logical: Int64) {
+    /// Allocated and logical size, plus the part of the allocated size a delete would
+    /// actually free. `reclaimable` leaves out blocks shared with another file (APFS
+    /// clones); see `CloneSize`.
+    private static func measure(_ path: String, excluding excluded: [String] = [])
+        -> (allocated: Int64, logical: Int64, reclaimable: Int64) {
         let start = URL(fileURLWithPath: path).standardizedFileURL.path
         let excluded = excluded.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
         func isInside(_ candidate: String, _ root: String) -> Bool {
             candidate == root || candidate.hasPrefix(root.hasSuffix("/") ? root : root + "/")
         }
-        if excluded.contains(where: { isInside(start, $0) }) { return (0, 0) }
+        if excluded.contains(where: { isInside(start, $0) }) { return (0, 0, 0) }
 
         var st = stat()
-        guard lstat(start, &st) == 0 else { return (0, 0) }
+        guard lstat(start, &st) == 0 else { return (0, 0, 0) }
         if st.st_mode & S_IFMT != S_IFDIR {
-            return (Int64(st.st_blocks) * 512, Int64(st.st_size))
+            let blocks = Int64(st.st_blocks) * 512
+            let owned = st.st_mode & S_IFMT == S_IFREG
+                ? CloneSize.reclaimable(allocated: blocks, name: start) : blocks
+            return (blocks, Int64(st.st_size), owned)
         }
 
         var allocated: Int64 = 0
         var logical: Int64 = 0
+        var reclaimable: Int64 = 0
         var stack = [start]
         while let current = stack.popLast() {
             if Task.isCancelled { break }
@@ -186,17 +193,37 @@ enum Analysis {
                 if mode == S_IFLNK || excluded.contains(where: { isInside(childPath, $0) }) { continue }
                 if mode == S_IFDIR { stack.append(childPath) }
                 else {
-                    allocated += Int64(child.st_blocks) * 512
+                    let blocks = Int64(child.st_blocks) * 512
+                    allocated += blocks
                     logical += Int64(child.st_size)
+                    reclaimable += mode == S_IFREG
+                        ? CloneSize.reclaimable(allocated: blocks, dirfd: dfd, name: name) : blocks
                 }
             }
             closedir(dir)
         }
-        return (allocated, logical)
+        return (allocated, logical, reclaimable)
     }
 
+    /// Allocated bytes. This is what the staging checks compare against, so it stays the
+    /// plain `st_blocks` figure; use `sizeOf` for "how much would deleting this free".
+    static func sizesOf(_ path: String, excluding excluded: [String] = [])
+        -> (allocated: Int64, logical: Int64) {
+        let m = measure(path, excluding: excluded)
+        return (m.allocated, m.logical)
+    }
+
+    /// What deleting `path` would free: allocated bytes minus blocks shared with another
+    /// file through an APFS clone. Chrome's `code_sign_clone` copies measure about zero
+    /// here, though `du` counts every copy in full.
     static func sizeOf(_ path: String, excluding excluded: [String] = []) -> Int64 {
-        sizesOf(path, excluding: excluded).allocated
+        measure(path, excluding: excluded).reclaimable
+    }
+
+    /// Size on disk including shared blocks, for places that describe the item itself
+    /// rather than what removing it frees (an installed app's bundle).
+    static func allocatedSizeOf(_ path: String, excluding excluded: [String] = []) -> Int64 {
+        measure(path, excluding: excluded).allocated
     }
 
     // MARK: quick wins
@@ -384,7 +411,7 @@ enum Analysis {
                 let appPath = root + "/" + entry
                 let name = (entry as NSString).deletingPathExtension
                 let bid = Bundle(path: appPath)?.bundleIdentifier.flatMap(validBundleID)
-                let bundleSize = sizeOf(appPath)
+                let bundleSize = allocatedSizeOf(appPath)
 
                 var leftovers: [String] = []
                 if let bid {

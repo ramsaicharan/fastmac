@@ -515,8 +515,9 @@ enum Categories {
                     let full = downloads + "/" + e
                     var st = stat()
                     guard lstat(full, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-                    let size = Int64(st.st_blocks) * 512
-                    guard size >= 5 << 20 else { continue }
+                    let allocated = Int64(st.st_blocks) * 512
+                    guard allocated >= 5 << 20 else { continue }
+                    let size = CloneSize.reclaimable(allocated: allocated, name: full)
                     let mtime = TimeInterval(st.st_mtimespec.tv_sec)
                     let ageDays = max(0, Int((Date().timeIntervalSince1970 - mtime) / 86400))
                     let stem = installerStem(e)
@@ -612,7 +613,8 @@ enum Categories {
             findings.append(CategoryFinding(
                 id: path, title: (path as NSString).lastPathComponent,
                 detail: sparseDescription(logical: logical, allocated: allocated),
-                paths: [path], size: allocated, logicalSize: logical, tier: "review"))
+                paths: [path], size: CloneSize.reclaimable(allocated: allocated, name: path),
+                logicalSize: logical, tier: "review"))
         }
         return CategoryGroup(
             id: "sparse-files", name: "VM & Disk Images", icon: "externaldrive.badge.questionmark",

@@ -27,6 +27,7 @@ final class FSNode: Identifiable {
     let isDir: Bool
     var size: Int64 = 0         // bytes allocated on disk (st_blocks * 512)
     var logical: Int64 = 0      // st_size — sparse files inflate this
+    var shared: Int64 = 0       // part of `size` shared with a clone elsewhere (files >= 1 MiB)
     var files: Int = 0
     var dirs: Int = 0
     var mtime: TimeInterval = 0

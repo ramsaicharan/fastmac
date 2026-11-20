@@ -2,6 +2,27 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased — clone-aware sizes
+
+- **Space shared between clones is no longer counted as space a cleanup would free.** APFS
+  clones (`cp -c`, Chrome's `code_sign_clone` copies under `/private/var/folders`, copied app
+  bundles) share every block with the original, yet `st_blocks` and `du` count each copy in
+  full: eight 1.43 GB Chrome clones looked like 11 GB and deleting them frees almost nothing.
+  FastMac now asks APFS how many bytes a file owns alone (`ATTR_CMNEXT_PRIVATESIZE`) and:
+  - **Cleanup sizes** (`Analysis.sizeOf`: storage watch findings, Quick Wins, Categories,
+    orphaned app data, leftovers) report what deleting the folder frees, leaving out blocks
+    shared with a file outside it. Installers in Downloads and VM & Disk Images use it too.
+  - **The scan keeps allocated sizes**, so folder totals still add up to the bytes in use. The
+    Inspector gains a **Shared with clones** line saying how much of a folder's size is shared,
+    and `--bench` prints the same total.
+  - **Installed app sizes, staging and undo checks, the duplicate finder and AI Storage still
+    use allocated size**, because they describe the item itself or are compared byte for byte.
+  - It is a lower bound: a folder that holds every copy of a clone set under-reports what
+    deleting it frees, since each copy sees the others as sharing its blocks. Only files of
+    4 MiB and up are asked (about 1% of files; a whole-home scan of 900,000 files stayed at
+    about 6.5 s), so small clones keep their allocated size. Volumes that are not APFS fall
+    back to allocated size.
+
 ## Unreleased — project leftovers and heavy swap
 
 - **Project leftovers.** Storage watch's daily pass now also looks inside code projects for
