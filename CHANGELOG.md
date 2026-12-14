@@ -2,6 +2,21 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased — stale browser profiles from the popup
+
+- **Stale browser test profiles can be cleared from the menu bar popup whenever there are
+  any.** The card used to appear only past 1 GB or 20 profiles; now any idle profile over
+  1 MB brings it up, alongside (not instead of) the two attention cards.
+- **Deleted, not moved to the Trash.** These are throwaway profiles that test tools make
+  again on their next run, and in the Trash they kept holding the space the button was
+  meant to free. Each is still re-checked at the moment of deletion: only folders this user
+  owns, directly inside a temp folder, recognisably a Chromium profile, with no live browser
+  lock and untouched for 30 minutes. The confirmation says it cannot be undone.
+- **Finds more of them.** Besides the user temp folder it now looks in `/private/tmp`
+  (scripts using `mktemp -d` templates, such as `aaa-view-check.*`), and at Chrome's own
+  hidden `.org.chromium.Chromium.*` and `.com.google.Chrome.*` folders. Other hidden folders
+  are still ignored.
+
 ## Unreleased — clone-aware sizes
 
 - **Space shared between clones is no longer counted as space a cleanup would free.** APFS

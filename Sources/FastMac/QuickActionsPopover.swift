@@ -184,7 +184,8 @@ struct QuickActionsPopover: View {
     // MARK: Storage
 
     /// Only findings that deserve attention reach here — at most two, worst first — so a
-    /// healthy Mac keeps a quiet popup. Each card states its evidence and its risk.
+    /// healthy Mac keeps a quiet popup, plus stale browser test profiles whenever there are
+    /// any to clear. Each card states its evidence and its risk.
     private var storageSection: some View {
         VStack(alignment: .leading, spacing: DS.Space.xs) {
             if let message = storage.message {

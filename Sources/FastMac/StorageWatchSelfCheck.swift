@@ -97,13 +97,13 @@ enum StorageWatchSelfCheck {
         // Re-validation: a profile picked up again after the reading must be skipped.
         try? fm.setAttributes([.modificationDate: now], ofItemAtPath: staleLock + "/DevToolsActivePort")
         var removed: [String] = []
-        let result = TempBrowserProfiles.clear(reading.idle, directory: root, now: now, log: false) { url in
+        let result = TempBrowserProfiles.clear(reading.idle, directories: [root], now: now, log: false) { url in
             removed.append(url.path); try fm.removeItem(at: url)
         }
         check(result.moved == 1 && result.skipped == 1, "re-validates at clear time and skips a profile that became active")
         check(removed == [idle] && fm.fileExists(atPath: staleLock), "only the still-idle profile is moved")
         let outside = TempBrowserProfiles.clear([root, NSHomeDirectory() + "/Documents", "/tmp"],
-                                                directory: root, now: now, log: false) { _ in removed.append("WRONG") }
+                                                directories: [root], now: now, log: false) { _ in removed.append("WRONG") }
         check(outside.moved == 0 && !removed.contains("WRONG"), "refuses anything that is not a direct child of the temp folder")
 
         let many = root + "/many"
@@ -117,14 +117,49 @@ enum StorageWatchSelfCheck {
         let sampled = TempBrowserProfiles.read(directory: many, now: now, sampleLimit: 3)
         check(sampled.idle.count == 7 && sampled.estimated, "estimates from a sample when there are many, and says so")
 
+        // Chrome's own hidden profile folders and a second temp folder (like /private/tmp).
+        let shared = root + "/shared-tmp"
+        try? fm.createDirectory(atPath: shared, withIntermediateDirectories: true)
+        let hidden = profile(".org.chromium.Chromium.Xa81kq", at: old)
+        let otherHidden = profile(".cache-not-chrome", at: old)
+        let sharedRoot = root
+        func sharedProfile(_ name: String) -> String {
+            let path = shared + "/" + name
+            try? fm.createDirectory(atPath: path + "/Default", withIntermediateDirectories: true)
+            fm.createFile(atPath: path + "/Local State", contents: Data(count: 4_096))
+            for p in [path + "/Local State", path + "/Default", path] { try? fm.setAttributes([.modificationDate: old], ofItemAtPath: p) }
+            return path
+        }
+        let viewCheck = sharedProfile("aaa-view-check.tkbVgw")
+        let both = TempBrowserProfiles.read(directories: [sharedRoot, shared], now: now)
+        check(both.idle.contains(hidden), "finds Chrome's own hidden .org.chromium.Chromium profile folders")
+        check(!both.idle.contains(otherHidden), "ignores other hidden folders, even ones that look like profiles")
+        check(both.idle.contains(viewCheck), "finds idle profiles in a second temp folder such as /private/tmp")
+        check(TempBrowserProfiles.read(directory: root, now: now).idle.contains(viewCheck) == false,
+              "a folder that is not listed is never read")
+        let deleted = TempBrowserProfiles.clear([viewCheck, hidden, otherHidden], directories: [sharedRoot, shared], now: now, log: false)
+        check(deleted.moved == 2 && deleted.skipped == 1, "deletes idle profiles from both folders and refuses the other hidden folder")
+        check(!fm.fileExists(atPath: viewCheck) && !fm.fileExists(atPath: hidden) && fm.fileExists(atPath: otherHidden),
+              "the profiles are deleted outright, so their space comes back at once")
+        check(TempBrowserProfiles.directories.contains("/private/tmp") && TempBrowserProfiles.directories.contains(TempBrowserProfiles.directory),
+              "watches the user temp folder and /private/tmp")
+
         // MARK: Policy
 
-        let tiny = TempBrowserProfiles.Reading(idle: ["a", "b"], active: 0, bytes: 2 * 1_048_576)
-        check(StorageWatchPolicy.tempProfiles(tiny) == nil, "a couple of small profiles raise nothing")
+        let shells = TempBrowserProfiles.Reading(idle: ["a", "b"], active: 0, bytes: 512 * 1_024)
+        check(StorageWatchPolicy.tempProfiles(shells) == nil, "empty profile shells that would free nothing raise no card")
+        let pair = TempBrowserProfiles.Reading(idle: ["a", "b"], active: 0, bytes: 6 * 1_048_576)
+        check(StorageWatchPolicy.tempProfiles(pair)?.urgency == .comfortable, "two small stale profiles are already offered for clearing")
         let today = TempBrowserProfiles.Reading(idle: (0..<474).map { "p\($0)" }, active: 7, bytes: 21 * gb, estimated: true)
         let found = StorageWatchPolicy.tempProfiles(today)
         check(found?.urgency == .attention && found?.action == .clearTempProfiles, "today's 474 profiles are flagged with a one-click fix")
         check(found?.note.risk == .safe && found?.sizeText?.hasPrefix("about ") == true, "the fix is Safe and the estimate is labelled")
+        check(found?.actionTitle == "Delete" && found?.note.undo.contains("not moved to the Trash") == true,
+              "the card says the profiles are deleted, not moved to the Trash")
+        let single = StorageWatchPolicy.tempProfiles(TempBrowserProfiles.Reading(idle: ["one"], active: 0, bytes: 30 * 1_048_576))
+        check(single?.urgency == .comfortable, "a single 30 MB stale profile is already worth a card")
+        check(StorageWatchPolicy.popup([single!]).map(\.id) == ["temp-profiles"],
+              "stale profiles reach the popup even when nothing needs attention")
 
         let chrome = WatchedCache.all.first { $0.id == "chrome" }!
         check(StorageWatchPolicy.cache(chrome, reading: CacheReading(bytes: gb, previous: nil), blocked: nil) == nil,
@@ -175,6 +210,11 @@ enum StorageWatchSelfCheck {
         check(tight.first?.urgency == .attention, "when the disk is tight, a 3 GB win is promoted into the popup")
         check(StorageWatchPolicy.popup(StorageWatchPolicy.ranked([small], diskStatus: .comfortable)).isEmpty,
               "a calm Mac gets a quiet popup")
+        let busy = StorageWatchPolicy.popup(StorageWatchPolicy.ranked([small, critical, found!], diskStatus: .comfortable))
+        check(busy.filter { $0.kind == .tempProfiles }.count == 1, "an attention-level profiles card is not added a second time")
+        let crowded = StorageWatchPolicy.popup(StorageWatchPolicy.ranked([critical, StorageWatchPolicy.cache(chrome, reading: CacheReading(bytes: 6 * gb, previous: nil), blocked: nil)!, single!], diskStatus: .comfortable))
+        check(crowded.count == 3 && crowded.last?.id == "temp-profiles",
+              "with two other cards up, the profiles card is added after them rather than pushed out")
 
         check(StorageWatchPolicy.notifiable(found!, previouslyNotified: nil), "a new problem notifies")
         check(!StorageWatchPolicy.notifiable(found!, previouslyNotified: "attention"), "the same problem does not notify twice")

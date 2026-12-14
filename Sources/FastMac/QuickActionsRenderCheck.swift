@@ -103,7 +103,7 @@ enum QuickActionsRenderCheck {
                                                                bytes: 21 * gib, estimated: true))].compactMap { $0 }, nil),
             ("storage-blocked", [StorageWatchPolicy.cache(WatchedCache.all[0], reading: CacheReading(bytes: 6 * gib, previous: 3 * gib),
                                                           blocked: "Quit Google Chrome first.")].compactMap { $0 },
-             "Moved 474 profiles (\(fmt(21 * gib))) to the Trash. Empty the Trash to get the space back."),
+             "Deleted 474 stale profiles, freeing \(fmt(21 * gib))."),
         ]
         for fixture in storageFixtures {
             let health = HealthMonitor(fixtureSample: healthSample(at: now, diskFree: 10 * gib), isMonitoring: true)

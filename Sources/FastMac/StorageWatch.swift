@@ -20,8 +20,10 @@ import CoreServices
 //     only what it reports, a 15-second limit);
 //   • never a scan of its own: it reads the summaries saved by scans you ran yourself.
 // It runs only while FastMac is open, skips the daily pass in Low Power Mode, never reads
-// file contents, never starts a disk scan, and never deletes outright — one-click fixes
-// move things to the Trash, like every other cleanup in FastMac.
+// file contents and never starts a disk scan. One-click fixes move things to the Trash, like
+// every other cleanup in FastMac, with one exception: idle browser test profiles in the temp
+// folders are deleted outright. They are throwaway, they come back on every test run, and in
+// the Trash they would keep holding the space the fix is meant to free.
 
 // MARK: Findings
 
@@ -116,19 +118,40 @@ struct FreeSpaceTrend: Codable {
     }
 }
 
-// MARK: Leftover browser profiles in the temp folder
+// MARK: Leftover browser profiles in the temp folders
 
-/// Headless-Chrome test runs that create a profile with `mkdtemp` and never delete it.
+/// Headless-Chrome test runs that create a profile with `mkdtemp` and never delete it:
+/// named ones (`fbp-*`, `aaa-view-check.*`), and the hidden `.org.chromium.Chromium.*` /
+/// `.com.google.Chrome.*` folders Chrome makes itself when a run passes no profile.
 ///
-/// The temp folder is outside the paths `Safety.canDelete` allows, deliberately. This has
-/// its own, narrower gate instead: a candidate must be a direct child of *this user's*
-/// temp folder, a real directory (not a symlink), recognisably a Chromium profile, and
-/// idle — with no browser holding it — at the moment it is moved.
+/// The temp folders are outside the paths `Safety.canDelete` allows, deliberately. This has
+/// its own, narrower gate instead: a candidate must be a direct child of *this user's* temp
+/// folder or of `/private/tmp`, owned by this user, a real directory (not a symlink),
+/// recognisably a Chromium profile, and idle — with no browser holding it — at the moment
+/// it is deleted.
 enum TempBrowserProfiles {
     static var directory: String {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count) > 0 else { return NSTemporaryDirectory() }
         return String(cString: buffer)
+    }
+
+    /// The shared temp folder. Scripts that pass `--user-data-dir=$(mktemp -d)` with a
+    /// template land here, so it holds the same leaks. Only folders this user owns count.
+    static let sharedTemp = "/private/tmp"
+
+    static var directories: [String] { [directory, sharedTemp] }
+
+    /// Hidden folders are skipped, except the ones Chromium names for itself.
+    static let hiddenPrefixes = [".org.chromium.Chromium.", ".com.google.Chrome."]
+
+    static func isCandidateName(_ name: String) -> Bool {
+        !name.hasPrefix(".") || hiddenPrefixes.contains { name.hasPrefix($0) }
+    }
+
+    static func ownedByUser(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && st.st_uid == getuid()
     }
 
     static let idleAfter: TimeInterval = 30 * 60
@@ -169,35 +192,43 @@ enum TempBrowserProfiles {
         return now.timeIntervalSince(newest) >= idleAfter
     }
 
-    private static func isDirectChild(_ path: String, of directory: String) -> Bool {
-        let dir = URL(fileURLWithPath: directory).standardizedFileURL.path
+    private static func isDirectChild(_ path: String, of directories: [String]) -> Bool {
         let item = URL(fileURLWithPath: path).standardizedFileURL
-        guard item.deletingLastPathComponent().path == dir else { return false }
+        let parent = item.deletingLastPathComponent().path
+        guard directories.contains(where: { URL(fileURLWithPath: $0).standardizedFileURL.path == parent }),
+              isCandidateName(item.lastPathComponent), ownedByUser(item.path) else { return false }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue,
               (try? FileManager.default.destinationOfSymbolicLink(atPath: item.path)) == nil else { return false }
         return true
     }
 
-    /// One listing of the folder. Sizes come from at most `sampleLimit` profiles; with
+    static func read(directory: String, now: Date = Date(), sampleLimit: Int = 5) -> Reading {
+        read(directories: [directory], now: now, sampleLimit: sampleLimit)
+    }
+
+    /// One listing of each folder. Sizes come from at most `sampleLimit` profiles; with
     /// more than that, the total is an estimate and is labelled as one.
-    static func read(directory: String = directory, now: Date = Date(), sampleLimit: Int = 5) -> Reading {
-        // One listing with entry types prefetched. A temp folder can hold tens of thousands
-        // of small files; only real directories are worth probing for profile markers.
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: URL(fileURLWithPath: directory), includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]) else { return Reading() }
+    static func read(directories: [String] = directories, now: Date = Date(), sampleLimit: Int = 5) -> Reading {
         var reading = Reading()
-        for entry in entries {
-            guard let values = try? entry.resourceValues(forKeys: Set(keys)),
-                  values.isDirectory == true, values.isSymbolicLink != true else { continue }
-            // Keep the caller's spelling of the folder: URL listing resolves /var to
-            // /private/var, and a path that changes form between read and clear would
-            // no longer match what the user was shown.
-            let path = (directory as NSString).appendingPathComponent(entry.lastPathComponent)
-            guard isProfile(path) else { continue }
-            if isIdle(path, now: now) { reading.idle.append(path) } else { reading.active += 1 }
+        // One listing per folder with entry types prefetched. A temp folder can hold tens of
+        // thousands of small files; only real directories are worth probing for markers.
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        for directory in directories {
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: URL(fileURLWithPath: directory), includingPropertiesForKeys: keys,
+                options: []) else { continue }
+            for entry in entries {
+                guard isCandidateName(entry.lastPathComponent),
+                      let values = try? entry.resourceValues(forKeys: Set(keys)),
+                      values.isDirectory == true, values.isSymbolicLink != true else { continue }
+                // Keep the caller's spelling of the folder: URL listing resolves /var to
+                // /private/var, and a path that changes form between read and clear would
+                // no longer match what the user was shown.
+                let path = (directory as NSString).appendingPathComponent(entry.lastPathComponent)
+                guard ownedByUser(path), isProfile(path) else { continue }
+                if isIdle(path, now: now) { reading.idle.append(path) } else { reading.active += 1 }
+            }
         }
         reading.idle.sort()
         guard !reading.idle.isEmpty else { return reading }
@@ -213,21 +244,22 @@ enum TempBrowserProfiles {
         return reading
     }
 
-    /// Moves idle profiles to the Trash. Every path is re-validated at the moment it is
-    /// moved, so a profile that a new test run picked up after the reading is left alone.
-    static func clear(_ paths: [String], directory: String = directory, now: Date = Date(), log: Bool = true,
-                      remove: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) })
+    /// Deletes idle profiles outright (not to the Trash, where they would keep their space).
+    /// Every path is re-validated at the moment it is deleted, so a profile that a new test
+    /// run picked up after the reading is left alone.
+    static func clear(_ paths: [String], directories: [String] = directories, now: Date = Date(), log: Bool = true,
+                      remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) })
         -> (moved: Int, skipped: Int, bytes: Int64) {
         var moved = 0, skipped = 0
         var bytes: Int64 = 0
         for path in paths {
-            guard isDirectChild(path, of: directory), isIdle(path, now: now) else { skipped += 1; continue }
+            guard isDirectChild(path, of: directories), isIdle(path, now: now) else { skipped += 1; continue }
             let size = Analysis.sizeOf(path)
             do {
                 try remove(URL(fileURLWithPath: path))
                 moved += 1
                 bytes += size
-                if log { Audit.log("trashed", bytes: size, path: path) }
+                if log { Audit.log("deleted", bytes: size, path: path) }
             } catch {
                 skipped += 1
             }
@@ -400,20 +432,25 @@ enum StorageWatchPolicy {
             action: .open(.categories), actionTitle: "Find what’s growing", blockedReason: nil)
     }
 
+    /// Smallest amount of stale profiles worth a card. Low on purpose: this card is the
+    /// popup's standing way to clear them, so any real idle profile brings it up. Only
+    /// empty shells, which free nothing, stay out.
+    static let tempReportBytes: Int64 = 1_048_576
+
     static func tempProfiles(_ reading: TempBrowserProfiles.Reading) -> StorageFinding? {
         let count = reading.idle.count
-        guard count > 0, reading.bytes >= 256 * 1_048_576 || count >= 5 else { return nil }
+        guard count > 0, reading.bytes >= tempReportBytes else { return nil }
         let attention = reading.bytes >= tempAttentionBytes || count >= tempAttentionCount
         return StorageFinding(
             id: "temp-profiles", kind: .tempProfiles,
-            title: "Leftover browser test profiles",
-            detail: "\(count) Chrome profile\(count == 1 ? "" : "s") in the temp folder, none open and untouched for 30+ minutes. Automated test runs leave these behind when they don’t clean up.",
+            title: "Stale browser test profiles",
+            detail: "\(count) Chrome profile\(count == 1 ? "" : "s") in your temp folders, none open and untouched for 30+ minutes. Automated test runs leave these behind when they don’t clean up.",
             bytes: reading.bytes, estimated: reading.estimated,
             urgency: attention ? .attention : .comfortable,
             note: RiskNote(.safe,
-                           what: "Moves only idle Chromium profiles from your temp folder to the Trash. Anything a browser is still using is skipped.",
-                           undo: "Finder → Trash → Put Back. Empty the Trash to get the space back."),
-            action: .clearTempProfiles, actionTitle: "Move to Trash", blockedReason: nil)
+                           what: "Deletes only idle Chromium profiles from your temp folders, so the space comes back at once. Anything a browser is still using is skipped, and nothing else in those folders is touched.",
+                           undo: "Can’t be undone: they are deleted, not moved to the Trash. Test tools make a fresh profile on their next run."),
+            action: .clearTempProfiles, actionTitle: "Delete", blockedReason: nil)
     }
 
     static func cache(_ cache: WatchedCache, reading: CacheReading, blocked: String?) -> StorageFinding? {
@@ -531,9 +568,16 @@ enum StorageWatchPolicy {
         }
     }
 
-    /// The popup stays quiet unless something deserves attention.
+    /// The popup stays quiet unless something deserves attention. Stale browser test
+    /// profiles are the exception: whenever there are any worth clearing, their card is
+    /// there too, so clearing them is always one click away.
     static func popup(_ ranked: [StorageFinding]) -> [StorageFinding] {
-        Array(ranked.filter { $0.urgency == .attention || $0.urgency == .critical }.prefix(popupLimit))
+        var cards = Array(ranked.filter { $0.urgency == .attention || $0.urgency == .critical }.prefix(popupLimit))
+        if !cards.contains(where: { $0.kind == .tempProfiles }),
+           let profiles = ranked.first(where: { $0.kind == .tempProfiles }) {
+            cards.append(profiles)
+        }
+        return cards
     }
 
     /// Findings worth a notification: a rise into attention or critical, once per rise.
@@ -749,8 +793,8 @@ final class StorageWatch: ObservableObject {
                     guard let self else { return }
                     self.working = nil
                     self.message = result.moved == 0
-                        ? "Nothing was moved — those profiles became active or were already gone."
-                        : "Moved \(result.moved) profile\(result.moved == 1 ? "" : "s") (\(fmt(result.bytes))) to the Trash. Empty the Trash to get the space back."
+                        ? "Nothing was deleted — those profiles became active or were already gone."
+                        : "Deleted \(result.moved) stale profile\(result.moved == 1 ? "" : "s"), freeing \(fmt(result.bytes))."
                         + (result.skipped > 0 ? " \(result.skipped) in use or changed were left alone." : "")
                     self.tick(allowDaily: false)
                 }
