@@ -81,7 +81,7 @@ enum RemovalSelfCheck {
                 return outcome
             },
             trash: { Remover.moveToTrash($0, home: home, trash: { try fm.moveItem(atPath: $0.path, toPath: bin + "/" + $0.lastPathComponent) }, log: false) },
-            free: { 5 << 30 }))
+            free: { usleep(100_000); return 5 << 30 }))         // slow, as on a busy Mac
 
         // A map of the folder, the way a scan leaves it.
         let root = FSNode(name: "Documents", path: home + "/Documents", isDir: true)

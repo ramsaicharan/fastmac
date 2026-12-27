@@ -276,8 +276,10 @@ final class AppStore: ObservableObject {
             // Low priority on purpose: whoever is working keeps the disk.
             for slot in outcome.held { outcome.left += await self.empty(slot) }
             if outcome.left > 0 { outcome.bytes = min(outcome.bytes, self.removing?.done ?? 0) }
+            // Read before anything is shown as finished, so the result takes the bar's place at once.
+            let free = await Task.detached { engine.free() }.value
+            self.removalOutcome = outcome.sentence(forGood: forGood, free: free)
             self.removing = nil
-            self.removalOutcome = outcome.sentence(forGood: forGood, free: await Task.detached { engine.free() }.value)
         }
     }
 
