@@ -43,7 +43,7 @@ enum DockerResourceProbe {
             return result
         }
         let config = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".docker").path
-        let contextCommand = ProjectProbe.runBounded(executable: executable,
+        let contextCommand = BoundedCommand.run(executable: executable,
             arguments: ["--config", config, "context", "inspect", "--format", contextFormat], timeout: 2, byteLimit: 8_192)
         guard contextCommand.exitCode == 0, !contextCommand.timedOut, !contextCommand.truncated,
               let context = parseContext(contextCommand.data) else {
@@ -55,7 +55,7 @@ enum DockerResourceProbe {
             result.message = "This Docker context does not use a local Unix socket."
             return result
         }
-        let listed = ProjectProbe.runBounded(executable: executable, arguments: ["--config", config] + listArguments, timeout: 3, byteLimit: 262_144)
+        let listed = BoundedCommand.run(executable: executable, arguments: ["--config", config] + listArguments, timeout: 3, byteLimit: 262_144)
         guard listed.error == nil, listed.exitCode == 0 || listed.timedOut || listed.truncated else {
             result.message = "The saved local Docker daemon is unavailable. Start your runtime, then refresh."
             return result
@@ -67,7 +67,7 @@ enum DockerResourceProbe {
         let selected = Array(running.prefix(32))
         if running.count > 32 { result.incomplete = true }
         if !selected.isEmpty, let statsArguments = arguments(endpoint: context.endpoint, operation: .stats, containerIDs: selected) {
-            let measured = ProjectProbe.runBounded(executable: executable, arguments: ["--config", config] + statsArguments, timeout: 4, byteLimit: 262_144)
+            let measured = BoundedCommand.run(executable: executable, arguments: ["--config", config] + statsArguments, timeout: 4, byteLimit: 262_144)
             if measured.error == nil, measured.exitCode == 0, !measured.timedOut, !measured.truncated {
                 let stats = parseStats(measured.data)
                 for index in result.containers.indices {
@@ -180,6 +180,13 @@ struct SleepAssertionReading: Sendable, Identifiable {
     let kind: String
     let duration: String
     var id: String { "\(pid)-\(assertionID)" }
+    /// "19:07:04"
+    var seconds: TimeInterval { duration.split(separator: ":").reduce(0) { $0 * 60 + (Double($1) ?? 0) } }
+}
+
+/// A program that stops this Mac, or its display, from sleeping.
+struct SleepKeeper: Identifiable, Equatable, Sendable {
+    let id: String, name: String, effect: String, since: String
 }
 
 struct SleepAssertionsSnapshot: Sendable {
@@ -189,13 +196,29 @@ struct SleepAssertionsSnapshot: Sendable {
     var assertions: [SleepAssertionReading] = []
     var incomplete = false
     var message = "Power assertions have not been refreshed."
+
+    /// Each program once per effect. Many apps still use the two older names. powerd is macOS
+    /// itself, which holds one whenever the display is on.
+    var keepers: [SleepKeeper] {
+        var seen: Set<String> = []
+        return assertions.compactMap { one in
+            let effect: String
+            switch one.kind {
+            case "PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion": effect = "Keeps the display on"
+            case "PreventUserIdleSystemSleep", "PreventSystemSleep", "NoIdleSleepAssertion": effect = "Keeps the Mac awake"
+            default: return nil
+            }
+            guard one.processName != "powerd", seen.insert(one.processName + effect).inserted else { return nil }
+            return SleepKeeper(id: one.id, name: one.processName, effect: effect, since: Ledger.span(one.seconds))
+        }
+    }
 }
 
 enum SleepAssertionProbe {
     /// pmset's installed manual documents -g assertions as a read-only summary of
     /// power assertions. User-supplied flags and power-management changes are absent.
     static func refresh() -> SleepAssertionsSnapshot {
-        let command = ProjectProbe.runBounded(executable: "/usr/bin/pmset", arguments: ["-g", "assertions"], timeout: 2, byteLimit: 262_144)
+        let command = BoundedCommand.run(executable: "/usr/bin/pmset", arguments: ["-g", "assertions"], timeout: 2, byteLimit: 262_144)
         var result = parse(command.data)
         result.incomplete = result.incomplete || command.timedOut || command.truncated
         if command.error != nil || (command.exitCode != 0 && !result.incomplete) {
@@ -237,103 +260,6 @@ enum SleepAssertionProbe {
             // Assertion descriptive names are deliberately not parsed: apps can put
             // document names, media titles and local paths in those descriptions.
         }
-        return result
-    }
-
-    static func meaning(_ kind: String) -> String {
-        switch kind {
-        case "PreventUserIdleSystemSleep": return "Prevents idle system sleep"
-        case "PreventSystemSleep": return "Prevents system sleep"
-        case "PreventUserIdleDisplaySleep", "InternalPreventDisplaySleep": return "Prevents idle display sleep"
-        case "UserIsActive": return "User activity signal"
-        case "BackgroundTask": return "Background task signal"
-        case "NetworkClientActive": return "Network activity signal"
-        default: return "Power-management assertion"
-        }
-    }
-}
-
-struct BrowserResourceGroup: Sendable, Identifiable {
-    let browser: String
-    let category: String
-    let pids: [pid_t]
-    let residentBytes: Int64?
-    let readableCount: Int
-    var id: String { "\(browser)-\(category)" }
-}
-
-struct BrowserResourcesSnapshot: Sendable {
-    var at = Date()
-    var groups: [BrowserResourceGroup] = []
-    var incomplete = false
-    var message = "Browser processes have not been refreshed."
-}
-
-enum BrowserResourceProbe {
-    struct Category: Sendable, Equatable {
-        let browser: String
-        let role: String
-    }
-
-    static func classify(path: String) -> Category? {
-        guard path.hasPrefix("/") else { return nil }
-        let components = path.split(separator: "/").map(String.init)
-        let app = components.first(where: { $0.hasSuffix(".app") })
-        let names: [String: String] = ["Google Chrome.app": "Google Chrome", "Google Chrome Canary.app": "Chrome Canary",
-            "Chromium.app": "Chromium", "Brave Browser.app": "Brave", "Microsoft Edge.app": "Microsoft Edge",
-            "Arc.app": "Arc", "Opera.app": "Opera", "Vivaldi.app": "Vivaldi", "Safari.app": "Safari", "Firefox.app": "Firefox"]
-        let executable = components.last ?? ""
-        guard let app, let browser = names[app] else {
-            // WebKit services are shared by Safari and other apps; their path alone
-            // does not identify the owning browser or a tab.
-            if path.contains("/WebKit.framework/"), executable.hasPrefix("com.apple.WebKit.") {
-                return Category(browser: "WebKit · owner unavailable", role: "Shared web helper")
-            }
-            return nil
-        }
-        let lower = executable.lowercased()
-        let role: String
-        if lower.contains("(renderer)") { role = "Renderer helper" }
-        else if lower.contains("(gpu)") { role = "Graphics helper" }
-        else if lower.contains("(plugin)") { role = "Plugin helper" }
-        else if lower.contains("helper") || lower.contains("plugin-container") { role = "Helper · role unavailable" }
-        else { role = "Browser process" }
-        return Category(browser: browser, role: role)
-    }
-
-    static func refresh() -> BrowserResourcesSnapshot {
-        var result = BrowserResourcesSnapshot()
-        let needed = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard needed > 0 else { result.message = "macOS process list unavailable."; return result }
-        let count = min(8_192, Int(needed) / MemoryLayout<pid_t>.size)
-        var pids = [pid_t](repeating: 0, count: count)
-        let bytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(count * MemoryLayout<pid_t>.size))
-        guard bytes > 0 else { result.message = "macOS process list unavailable."; return result }
-        result.incomplete = Int(needed) / MemoryLayout<pid_t>.size > count
-        struct Accumulator { var browser: String; var role: String; var pids: [pid_t] = []; var bytes: Int64 = 0; var readable = 0 }
-        var groups: [String: Accumulator] = [:]
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.75
-        for pid in pids.prefix(min(count, Int(bytes) / MemoryLayout<pid_t>.size)) where pid > 1 {
-            if ProcessInfo.processInfo.systemUptime > deadline { result.incomplete = true; break }
-            guard let identity = ProcessIdentity.capture(pid: pid), identity.uid == getuid(), let category = classify(path: identity.path) else { continue }
-            var info = proc_taskinfo()
-            let size = Int32(MemoryLayout<proc_taskinfo>.size)
-            let readable = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, size) == size && info.pti_resident_size <= UInt64(Int64.max)
-            guard ProcessIdentity.capture(pid: pid) == identity else { continue }
-            let key = "\(category.browser)-\(category.role)"
-            var item = groups[key] ?? Accumulator(browser: category.browser, role: category.role)
-            item.pids.append(pid)
-            if readable {
-                let sum = item.bytes.addingReportingOverflow(Int64(info.pti_resident_size))
-                if !sum.overflow { item.bytes = sum.partialValue; item.readable += 1 }
-            }
-            groups[key] = item
-        }
-        result.groups = groups.values.map {
-            BrowserResourceGroup(browser: $0.browser, category: $0.role, pids: $0.pids.sorted(),
-                                 residentBytes: $0.readable > 0 ? $0.bytes : nil, readableCount: $0.readable)
-        }.sorted { $0.id < $1.id }
-        result.message = result.incomplete ? "Partial process snapshot. Only accessible processes owned by you are included." : "Generic executable categories · processes owned by you."
         return result
     }
 }

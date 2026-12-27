@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 
 mkdir -p build
 APP="build/FastMac.app"
-VERSION="${FASTMAC_VERSION:-2.1.0}"
-BUILD_NUMBER="${FASTMAC_BUILD:-10}"
+VERSION="${FASTMAC_VERSION:-3.0.0}"
+BUILD_NUMBER="${FASTMAC_BUILD:-11}"
 CONF="${1:-release}"
 case "$CONF" in debug|release) ;; *) echo "usage: scripts/bundle.sh [debug|release]"; exit 2 ;; esac
 SIGNING_IDENTITY="${FASTMAC_SIGNING_IDENTITY--}"
@@ -120,11 +120,11 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>FastMac · MIT License</string>
   <key>NSDesktopFolderUsageDescription</key>
-  <string>FastMac measures what is using space on your Desktop when you request a scan.</string>
+  <string>FastMac measures what uses space on your Desktop when you scan.</string>
   <key>NSDocumentsFolderUsageDescription</key>
-  <string>FastMac measures what is using space in your Documents when you request a scan.</string>
+  <string>FastMac looks in your projects for old test files it can clean, and measures what uses space when you scan.</string>
   <key>NSDownloadsFolderUsageDescription</key>
-  <string>FastMac measures what is using space in your Downloads when you request a scan.</string>
+  <string>FastMac looks for installers you no longer need, and measures what uses space when you scan.</string>
   <key>NSRemovableVolumesUsageDescription</key>
   <string>FastMac can map external drives you choose to scan.</string>
 </dict>

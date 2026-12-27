@@ -1,25 +1,10 @@
 import Foundation
 
-/// Headless checks for the menu-bar / alerts / history / onboarding / export feature
-/// set. Returns "PASS …" / "FAIL …" lines rather than asserting, so a caller (see
-/// main.swift's `--shellcheck`) can print everything and decide the exit code once.
-///
-/// What this CAN verify by actually running it: the pure decision logic (alert
-/// edge-triggering and rate limiting), history persistence and diffing including
-/// malformed-file tolerance, export byte-building, and the wall-clock cost of the
-/// menu bar's per-tick sampling work.
-///
-/// What this CANNOT verify headlessly, and does not pretend to: that the
-/// NSStatusItem actually renders, that a real UNUserNotificationCenter authorization
-/// prompt appears and a real system notification is delivered, or that the
-/// onboarding sheet displays correctly. Those were checked by reading the code and
-/// by compiling it, not by exercising them — see HANDOFF.md's self-critique.
+/// Saving and comparing past scans, including damaged files, and the cost of one background reading.
 enum ShellSelfCheck {
     static func run() -> [String] {
         var lines: [String] = []
-        checkAlerts(&lines)
         checkHistory(&lines)
-        checkExporter(&lines)
         checkFDA(&lines)
         checkMenuBarCost(&lines)
         return lines
@@ -28,50 +13,6 @@ enum ShellSelfCheck {
     private static func record(_ lines: inout [String], _ ok: Bool, _ label: String, _ detail: String = "") {
         let tag = ok ? "PASS" : "FAIL"
         lines.append("\(tag) \(label)" + (detail.isEmpty ? "" : " — \(detail)"))
-    }
-
-    // MARK: Alerts
-
-    private static func checkAlerts(_ lines: inout [String]) {
-        var ev = AlertEvaluator(freeDiskThresholdBytes: 10 << 30, memoryPressureThreshold: 80,
-                                sustainedSeconds: 300, rateLimit: 6 * 3600)
-        let t0 = Date()
-
-        // Plenty of free space, low pressure: silence.
-        var fires = ev.evaluate(diskFree: 50 << 30, pressure: 20, now: t0)
-        record(&lines, fires.isEmpty, "alerts: quiet when healthy")
-
-        // Disk drops below threshold: fires exactly once on the transition.
-        fires = ev.evaluate(diskFree: 5 << 30, pressure: 20, now: t0.addingTimeInterval(1))
-        record(&lines, fires == [.disk], "alerts: disk fires on transition into low space")
-        fires = ev.evaluate(diskFree: 4 << 30, pressure: 20, now: t0.addingTimeInterval(2))
-        record(&lines, fires.isEmpty, "alerts: disk does not nag while still low")
-
-        // Recovers, then drops again after the rate limit: fires again.
-        fires = ev.evaluate(diskFree: 50 << 30, pressure: 20, now: t0.addingTimeInterval(3))
-        record(&lines, fires.isEmpty, "alerts: disk recovery fires nothing")
-        fires = ev.evaluate(diskFree: 4 << 30, pressure: 20, now: t0.addingTimeInterval(3600 * 7))
-        record(&lines, fires == [.disk], "alerts: disk re-fires after recovery + rate limit elapsed")
-
-        // Rate limit blocks a same-day repeat even across a fresh transition.
-        fires = ev.evaluate(diskFree: 50 << 30, pressure: 20, now: t0.addingTimeInterval(3600 * 7 + 10))
-        fires = ev.evaluate(diskFree: 4 << 30, pressure: 20, now: t0.addingTimeInterval(3600 * 7 + 20))
-        record(&lines, fires.isEmpty, "alerts: disk rate limit blocks a too-soon repeat")
-
-        // Memory: a brief spike below the sustained window must not alert.
-        var mv = AlertEvaluator(freeDiskThresholdBytes: 1, memoryPressureThreshold: 80,
-                                sustainedSeconds: 300, rateLimit: 6 * 3600)
-        fires = mv.evaluate(diskFree: 999, pressure: 90, now: t0)
-        fires.append(contentsOf: mv.evaluate(diskFree: 999, pressure: 40, now: t0.addingTimeInterval(60)))
-        record(&lines, fires.isEmpty, "alerts: memory spike shorter than sustain window is silent")
-
-        // Sustained past the window fires once, then latches quiet while it persists.
-        fires = mv.evaluate(diskFree: 999, pressure: 90, now: t0.addingTimeInterval(200))
-        record(&lines, fires.isEmpty, "alerts: memory not yet sustained long enough")
-        fires = mv.evaluate(diskFree: 999, pressure: 90, now: t0.addingTimeInterval(200 + 301))
-        record(&lines, fires == [.memory], "alerts: memory fires once sustained past the window")
-        fires = mv.evaluate(diskFree: 999, pressure: 95, now: t0.addingTimeInterval(200 + 400))
-        record(&lines, fires.isEmpty, "alerts: memory does not nag while still sustained-bad")
     }
 
     // MARK: History
@@ -139,40 +80,13 @@ enum ShellSelfCheck {
                "history: deletes only the selected entry")
     }
 
-    // MARK: Export
-
-    private static func checkExporter(_ lines: inout [String]) {
-        let root = FSNode(name: "root", path: "/tmp/selftest-export", isDir: true)
-        root.size = 300; root.logical = 300; root.files = 2; root.dirs = 1
-        let child = FSNode(name: "child", path: "/tmp/selftest-export/child", isDir: true)
-        child.size = 100; child.logical = 100; child.files = 1; child.dirs = 0
-        child.parent = root
-        root.children = [child]
-        let result = ScanResult(root: root, bytes: 300, files: 2, dirs: 1, errors: 0,
-                                elapsed: 0.5, bigFiles: [], bySize: [:])
-
-        let csv = Exporter.buildCSV(result)
-        record(&lines, csv.contains("/tmp/selftest-export/child") && csv.hasPrefix("path,name,"),
-              "export: CSV includes every directory row")
-
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        if let data = Exporter.buildJSON(result),
-           let payload = try? dec.decode(Exporter.ExportPayload.self, from: data) {
-            record(&lines, payload.directories.count == 2 && payload.bytes == 300,
-                  "export: JSON round-trips the scan tree")
-        } else {
-            record(&lines, false, "export: JSON round-trips the scan tree", "encode/decode failed")
-        }
-    }
-
     // MARK: FDA
 
     private static func checkFDA(_ lines: inout [String]) {
         // Can only confirm it runs to completion without crashing or throwing — the
         // true/false answer is a property of this machine's actual TCC grant, which
         // a headless check cannot control.
-        _ = FDACheck.hasFullDiskAccess()
+        _ = FullDiskAccess.check()
         record(&lines, true, "onboarding: FDA probe completes without crashing")
     }
 
@@ -185,7 +99,7 @@ enum ShellSelfCheck {
         var maxV: Double = 0
         for _ in 0..<iterations {
             let t0 = DispatchTime.now()
-            _ = MenuBarStats.sample()
+            _ = HealthProbe.sample()
             let dt = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000
             total += dt
             minV = min(minV, dt); maxV = max(maxV, dt)

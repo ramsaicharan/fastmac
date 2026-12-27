@@ -27,7 +27,7 @@ struct StartupChange: Identifiable, Sendable {
     let current: StartupFact
     let prior: StartupFact?
     var id: String { current.id }
-    var title: String { prior == nil ? "Newly observed" : "Configuration changed" }
+    var title: String { prior == nil ? "New" : "Changed" }
 }
 
 struct StartupBaseline: Codable, Sendable {
@@ -109,29 +109,29 @@ struct StartupChangesReview: View {
     @ObservedObject var model: StartupChangesModel
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Startup changes").font(.title2.bold())
-            Text("Newly observed means absent from the accepted baseline, not proof of a recent installation. App ownership is inferred from labels and paths; it is not signature verification.").font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: DS.Space.md) {
+            Text("New or changed since you last looked").font(.dsTitle)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: DS.Space.sm) {
                     ForEach(model.changes) { change in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(change.title, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-                            Text(change.current.label).font(.headline)
-                            Text("\(change.current.owner) · \(change.current.domain)").font(.caption)
-                            Text(change.current.program).font(.caption.monospaced()).textSelection(.enabled)
-                            if let prior = change.prior, prior.program != change.current.program {
-                                Text("Previously: \(prior.program)").font(.caption).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(change.current.owner).font(.dsHeadline)
+                                Text(change.title).font(.dsCaptionEmphasis).foregroundStyle(DS.Palette.warning)
+                                Spacer()
+                                Button("Looks right") { model.acknowledge(change) }.buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).disabled(model.busy)
                             }
-                            Text(change.current.id).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-                            Button("Expected — acknowledge this version") { model.acknowledge(change) }.disabled(model.busy)
-                        }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+                            Text("\(change.current.label), \(change.current.domain)").font(.dsCaption).foregroundStyle(.secondary)
+                            Text(change.current.program).font(.dsCaption).foregroundStyle(.secondary).textSelection(.enabled)
+                            if let prior = change.prior, prior.program != change.current.program {
+                                Text("Before: \(prior.program)").font(.dsCaption).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).dsCard(padding: DS.Space.sm)
                     }
                 }
             }.frame(minHeight: 150, maxHeight: 360)
-            Text(model.status).font(.caption).foregroundStyle(.secondary)
-            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.padding(24).frame(width: 610)
+            HStack { Spacer(); Button("Done") { dismiss() }.buttonStyle(DSButtonStyle(kind: .primary)).keyboardShortcut(.cancelAction) }
+        }.padding(DS.Space.lg).frame(width: 560).background(DS.Palette.canvas)
     }
 }

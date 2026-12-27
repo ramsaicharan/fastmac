@@ -1,24 +1,37 @@
 import SwiftUI
 import AppKit
 
-/// A short path from an observed problem to a reviewed action. App identity is
-/// captured in the pending action so live readings cannot change its target.
+/// The menu bar popup: how the Mac is doing, what can be cleaned, and the open apps.
+/// Whatever a confirmation is about is captured when it opens, so live readings cannot
+/// change its target.
 @MainActor
 struct QuickActionsPopover: View {
     @ObservedObject var health: HealthMonitor
     @ObservedObject var activity: ActivityMonitor
     @ObservedObject var model: QuickActionsModel
     @ObservedObject var storage: StorageWatch
+    @ObservedObject var cleaning: CleanCenter
+    @ObservedObject var ledger: LedgerMonitor
     let onNavigate: (ViewKind) -> Void
     let onSettings: () -> Void
     let onRefresh: () -> Void
     @State private var sort: AppSort = .memory
-    @State private var pending: PendingQuit?
-    @State private var pendingStorage: StorageFinding?
+    @State private var panel: Panel?
     @Namespace private var sortSelection
+
+    init(health: HealthMonitor, activity: ActivityMonitor, model: QuickActionsModel, storage: StorageWatch, ledger: LedgerMonitor,
+         onNavigate: @escaping (ViewKind) -> Void, onSettings: @escaping () -> Void, onRefresh: @escaping () -> Void) {
+        self.health = health; self.activity = activity; self.model = model; self.storage = storage
+        cleaning = storage.cleaning; self.ledger = ledger
+        self.onNavigate = onNavigate; self.onSettings = onSettings; self.onRefresh = onRefresh
+    }
 
     fileprivate enum AppSort: String, CaseIterable { case memory = "Memory", cpu = "CPU" }
     private struct PendingQuit { let app: QuickActionApp; let force: Bool }
+    /// What covers the popup while it waits for an answer.
+    private enum Panel { case clean, servers, quit(PendingQuit) }
+    /// A project holding less than this is not worth a row above the apps.
+    private static let projectWorthShowing: Int64 = 512 << 20
     private var accent: Color { DS.Palette.accent }
     private var sample: HealthSample? { health.sample }
     private var paused: Bool { !health.isMonitoring }
@@ -28,7 +41,13 @@ struct QuickActionsPopover: View {
     }
     private var statusColor: Color { paused || hasOldReading ? .secondary : sample?.status.color ?? .secondary }
     private var orderedApps: [QuickActionApp] {
-        model.apps.sorted { a, b in
+        // What an app really holds, helpers included, where the ledger has it.
+        model.apps.map { app in
+            guard let bytes = ledger.ledger?.bytes(ofApp: app.appKey) else { return app }
+            var app = app
+            app.residentBytes = bytes; app.memoryIncludesHelpers = true
+            return app
+        }.sorted { a, b in
             if (a.response == .didNotRespond) != (b.response == .didNotRespond) {
                 return a.response == .didNotRespond
             }
@@ -48,30 +67,44 @@ struct QuickActionsPopover: View {
             header
             metrics
             if let notice { noticeBanner(notice) }
-            if !storage.popupFindings.isEmpty || storage.message != nil { storageSection }
+            CleanCard(center: cleaning) { panel = .clean; cleaning.open(.popup) }
+            ServersCard(ledger: ledger) { panel = .servers }
+            ForEach(storage.popupFindings) { finding in FindingCard(finding: finding) { act(on: finding) } }
             appHeading
             if scrollApps {
-                ScrollView { appList(orderedApps) }
+                ScrollView { list(rows) }
                     .scrollIndicators(.never)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                appList(Array(orderedApps.prefix(4)))
+                // Drawings cannot scroll, so they show as many rows as fit under the cards.
+                list(Array(rows.prefix(5 - min(3, storage.popupFindings.count + (ledger.idle.isEmpty ? 0 : 1)))))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-            appTools
+            responseNote
             footer
         }
         .padding(DS.Space.md)
         .frame(maxWidth: .infinity)
         .frame(maxHeight: .infinity, alignment: .top)
         .foregroundStyle(.primary)
-        .disabled(pending != nil || pendingStorage != nil)
-        .accessibilityHidden(pending != nil || pendingStorage != nil)
+        .disabled(panel != nil)
+        .accessibilityHidden(panel != nil)
         .overlay {
-            if let pending { confirmation(pending).transition(.opacity) }
-            else if let pendingStorage { storageConfirmation(pendingStorage).transition(.opacity) }
+            switch panel {
+            case .clean: CleanPanel(center: cleaning, onClose: { panel = nil; cleaning.close(.popup) }).transition(.opacity)
+            case .servers: ServersPanel(ledger: ledger, onClose: { panel = nil }).transition(.opacity)
+            case .quit(let action): confirmation(action).transition(.opacity)
+            case nil: EmptyView()
+            }
         }
-        .animation(DS.Motion.quick, value: pending == nil && pendingStorage == nil)
+        .animation(DS.Motion.quick, value: panel == nil)
+    }
+
+    private func act(on finding: StorageFinding) {
+        switch finding.action {
+        case .clean: panel = .clean; cleaning.open(.popup)
+        case .open(let view): onNavigate(view)
+        }
     }
 
     // MARK: Header
@@ -102,12 +135,12 @@ struct QuickActionsPopover: View {
         HStack(spacing: DS.Space.xs) {
             metric("Memory", value: memoryValue, detail: pressureText, symbol: "memorychip",
                    color: paused ? .secondary : sample?.memoryStatus.color ?? .secondary,
-                   fraction: memoryFraction, route: .memory)
+                   fraction: memoryFraction, route: .projects)
             metric("CPU", value: activity.latest?.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "—",
                    detail: "All apps", symbol: "cpu", color: accent,
                    fraction: activity.latest?.cpuPercent.map { $0 / 100 }, route: .performance)
             metric("Storage", value: diskFree.map(fmt) ?? "—", detail: "Free", symbol: "internaldrive",
-                   color: accent, fraction: diskUsedFraction, route: .health)
+                   color: storageColor, fraction: diskUsedFraction, route: .health)
         }
     }
 
@@ -141,6 +174,10 @@ struct QuickActionsPopover: View {
         guard let used = activity.latest?.memoryUsed, let total = activity.latest?.memoryTotal, total > 0 else { return nil }
         return Double(used) / Double(total)
     }
+    private var storageColor: Color {
+        guard let status = sample?.storageStatus, status == .attention || status == .critical else { return accent }
+        return status.color
+    }
     private var diskFree: Int64? {
         if let free = activity.latest?.diskFree { return free }
         guard let sample, sample.diskAvailable else { return nil }
@@ -161,7 +198,7 @@ struct QuickActionsPopover: View {
 
     /// Shown only when something deserves attention, so the calm state stays quiet.
     private var notice: (symbol: String, text: String, color: Color)? {
-        if paused { return ("pause.circle.fill", "Monitoring is paused. Refresh for a new reading.", .secondary) }
+        if paused { return ("pause.circle.fill", "Monitoring is paused.", .secondary) }
         if hasOldReading { return ("clock.fill", "These readings are a few minutes old.", .secondary) }
         if let sample, sample.memoryPressure == .warning || sample.memoryPressure == .critical {
             return ("exclamationmark.circle.fill", "Memory is under pressure. Quit an app you aren’t using.", sample.memoryStatus.color)
@@ -175,75 +212,27 @@ struct QuickActionsPopover: View {
             Text(notice.text).foregroundStyle(.primary.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            if paused {
+                Button("Resume") { Settings.shared.healthMonitoringEnabled = true }
+                    .buttonStyle(DSButtonStyle(kind: .quiet, compact: true))
+            }
         }
         .font(.dsCaption)
         .padding(.horizontal, DS.Space.sm - 2).padding(.vertical, DS.Space.xs)
         .background(notice.color.opacity(0.12), in: RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous))
     }
 
-    // MARK: Storage
-
-    /// Only findings that deserve attention reach here — at most two, worst first — so a
-    /// healthy Mac keeps a quiet popup. Each card states its evidence and its risk.
-    private var storageSection: some View {
-        VStack(alignment: .leading, spacing: DS.Space.xs) {
-            if let message = storage.message {
-                HStack(alignment: .firstTextBaseline, spacing: DS.Space.xs) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(DS.Palette.accent)
-                    Text(message).foregroundStyle(.primary.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button { storage.message = nil } label: { Image(systemName: "xmark") }
-                        .buttonStyle(DSIconButtonStyle())
-                        .help("Dismiss").accessibilityLabel("Dismiss")
-                }
-                .font(.dsCaption)
-                .padding(.horizontal, DS.Space.sm - 2).padding(.vertical, DS.Space.xs)
-                .background(DS.Palette.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous))
-            }
-            ForEach(storage.popupFindings) { finding in
-                StorageCard(finding: finding, working: storage.working == finding.id) {
-                    if case .open(let view) = finding.action { onNavigate(view) }
-                    else { pendingStorage = finding }
-                }
-            }
-        }
-    }
-
-    private func storageConfirmation(_ finding: StorageFinding) -> some View {
-        ZStack {
-            DS.Palette.canvas.opacity(0.97)
-            VStack(alignment: .leading, spacing: DS.Space.md) {
-                IconPlate(symbol: "trash", tint: accent, size: 44)
-                Text(finding.title + (finding.sizeText.map { " — \($0)" } ?? ""))
-                    .font(.dsTitle).fixedSize(horizontal: false, vertical: true)
-                Text(finding.detail).font(.dsBody).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                RiskDetail(note: finding.note)
-                HStack {
-                    Button("Cancel") { pendingStorage = nil }.keyboardShortcut(.defaultAction)
-                    Spacer()
-                    Button(finding.actionTitle) {
-                        pendingStorage = nil
-                        storage.perform(finding)
-                    }
-                }
-                .controlSize(.large).padding(.top, DS.Space.xs)
-            }
-            .padding(DS.Space.xl - 4)
-        }
-        .accessibilityAddTraits(.isModal).onExitCommand { pendingStorage = nil }
-    }
-
     // MARK: Apps
 
     private var appHeading: some View {
         HStack(spacing: 6) {
-            Text("Open apps").font(.system(size: 13, weight: .semibold))
-            Text("\(model.apps.count)")
-                .font(.dsCaptionEmphasis).monospacedDigit().foregroundStyle(.secondary)
-                .padding(.horizontal, 6).padding(.vertical, 1)
-                .background(DS.Palette.fill, in: Capsule())
-            InfoButton("Memory is approximate resident memory for each app, including helpers where shown. Quitting an app does not guarantee that amount is freed. CPU counts 100% per fully used core, so busy apps can exceed 100%.")
+            Text("Running now").font(.system(size: 13, weight: .semibold))
+            InfoButton("Memory is everything a program holds, including what macOS compressed or moved to disk. CPU counts 100% per fully used core, so busy apps can exceed 100%.")
+            Button { model.checkResponsiveness() } label: { Image(systemName: model.isChecking ? "ellipsis" : "stethoscope") }
+                .buttonStyle(DSIconButtonStyle(size: 22))
+                .disabled(model.isChecking || model.busyAppID != nil)
+                .help("Ask each open app for a reply, to find one that is stuck")
+                .accessibilityLabel(model.isChecking ? "Checking responses" : "Check which apps respond")
             Spacer()
             sortPicker
         }
@@ -275,64 +264,75 @@ struct QuickActionsPopover: View {
         .background(DS.Palette.fill, in: RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous))
     }
 
-    private func appList(_ apps: [QuickActionApp]) -> some View {
+    private enum Row: Identifiable {
+        case app(QuickActionApp), project(Ledger.Owner)
+        var id: String {
+            switch self { case .app(let app): app.id; case .project(let owner): "\(owner.kind)" }
+        }
+    }
+
+    /// Projects and apps in one ranking. What runs in a project is rarely an app, and is often
+    /// the largest thing on the Mac.
+    private var rows: [Row] {
+        guard sort == .memory else { return orderedApps.map(Row.app) }
+        var projects = (ledger.ledger?.owners ?? []).filter { $0.isProject && $0.bytes >= Self.projectWorthShowing }[...]
+        var out: [Row] = []
+        for app in orderedApps {
+            while let next = projects.first, app.response != .didNotRespond, next.bytes > app.residentBytes ?? -1 {
+                out.append(.project(next)); projects.removeFirst()
+            }
+            out.append(.app(app))
+        }
+        return out + projects.map(Row.project)
+    }
+
+    private func list(_ rows: [Row]) -> some View {
         VStack(spacing: 2) {
-            if apps.isEmpty {
+            if rows.isEmpty {
                 VStack(spacing: DS.Space.xs) {
                     Image(systemName: "app.dashed").font(.system(size: 26, weight: .light)).foregroundStyle(.tertiary)
                     Text("No other open apps").font(.dsBodyEmphasis)
-                    Text("Background services are listed in Performance.").font(.dsCaption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, DS.Space.xl)
             } else {
-                ForEach(apps) { app in
-                    QuickAppRow(app: app, sortByMemory: sort == .memory,
-                                busy: model.busyAppID == app.id, disabled: model.busyAppID != nil,
-                                help: appHelp(app),
-                                onQuit: { pending = PendingQuit(app: app, force: false) },
-                                onForceQuit: { pending = PendingQuit(app: app, force: true) })
+                ForEach(rows) { row in
+                    switch row {
+                    case .project(let owner): ProjectRow(owner: owner) { onNavigate(.projects) }
+                    case .app(let app):
+                        QuickAppRow(app: app, sortByMemory: sort == .memory,
+                                    busy: model.busyAppID == app.id, disabled: model.busyAppID != nil,
+                                    help: appHelp(app),
+                                    onQuit: { panel = .quit(PendingQuit(app: app, force: false)) },
+                                    onForceQuit: { panel = .quit(PendingQuit(app: app, force: true)) })
+                    }
                 }
             }
         }
-        .animation(DS.Motion.standard, value: orderedApps.map(\.id))
+        .animation(DS.Motion.standard, value: rows.map(\.id))
     }
 
     private func appHelp(_ app: QuickActionApp) -> String {
         let at = app.metricsAt.map { $0.formatted(date: .omitted, time: .standard) } ?? "unavailable"
-        return "\(app.memoryIncludesHelpers ? "App and helpers" : "Main app only"). Resident memory is approximate; closing an app does not guarantee this amount is freed. CPU 100% = one core. Reading: \(at)."
+        return "\(app.memoryIncludesHelpers ? "App and helpers" : "Main app only"). CPU 100% = one core. Reading: \(at)."
             + (app.responseCheckedAt.map { " Response checked \($0.formatted(date: .omitted, time: .standard))." } ?? "")
     }
 
-    private var appTools: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button { model.checkResponsiveness() } label: {
-                    Label(model.isChecking ? "Checking responses…" : "Check responses", systemImage: "waveform.path")
-                }
-                .buttonStyle(DSButtonStyle(kind: .quiet, compact: true))
-                .disabled(model.isChecking || model.busyAppID != nil)
-                .help("Ask each open app for a reply. A missed reply is a cue to review, not proof an app is frozen.")
-                Spacer()
-                Button { onNavigate(.performance) } label: {
-                    HStack(spacing: 3) {
-                        Text("All processes")
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+    /// What the last response check or quit had to say.
+    @ViewBuilder private var responseNote: some View {
+        if model.actionMessage != nil || model.statusMessage != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                if !model.accessibilityTrusted && model.statusMessage != nil {
+                    Button("Open Accessibility Settings…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                            NSWorkspace.shared.open(url)
+                        }
                     }
+                    .buttonStyle(.plain).font(.dsCaptionEmphasis).foregroundStyle(accent)
                 }
-                .buttonStyle(DSButtonStyle(kind: .quiet, compact: true, tint: .secondary))
-            }
-            .padding(.horizontal, -(DS.Space.xs + 2))
-            if !model.accessibilityTrusted && model.statusMessage != nil {
-                Button("Open Accessibility Settings…") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                        NSWorkspace.shared.open(url)
-                    }
+                if let message = model.actionMessage ?? model.statusMessage {
+                    Text(message).font(.dsCaption).foregroundStyle(.secondary).lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.plain).font(.dsCaptionEmphasis).foregroundStyle(accent)
-            }
-            if let message = model.actionMessage ?? model.statusMessage {
-                Text(message).font(.dsCaption).foregroundStyle(.secondary).lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -340,36 +340,13 @@ struct QuickActionsPopover: View {
     // MARK: Footer
 
     private var footer: some View {
-        VStack(spacing: DS.Space.sm - 2) {
-            Divider()
-            HStack(spacing: DS.Space.xs) {
-                Button { onNavigate(.health) } label: {
-                    Label("Open Dashboard", systemImage: "square.grid.2x2")
-                }
-                .buttonStyle(DSButtonStyle(kind: .primary, fullWidth: true))
-                Button { onNavigate(.quick) } label: {
-                    Label("Free up space", systemImage: "sparkles")
-                }
+        HStack(spacing: DS.Space.xs) {
+            Button { onNavigate(.health) } label: { Label("Open Dashboard", systemImage: "square.grid.2x2") }
                 .buttonStyle(DSButtonStyle(kind: .secondary, fullWidth: true))
-                Button(action: onSettings) { Image(systemName: "gearshape") }
-                    .buttonStyle(DSIconButtonStyle(size: 32))
-                    .help("Settings").accessibilityLabel("Settings")
-            }
-            HStack {
-                Text(readingText).lineLimit(1)
-                Spacer()
-                Button(paused ? "Resume monitoring" : "Pause") { Settings.shared.healthMonitoringEnabled.toggle() }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(paused ? "Resume monitoring" : "Pause monitoring")
-            }
-            .font(.dsCaption).foregroundStyle(.secondary)
+            Button(action: onSettings) { Image(systemName: "gearshape") }
+                .buttonStyle(DSIconButtonStyle(size: 32))
+                .help("Settings").accessibilityLabel("Settings")
         }
-    }
-
-    private var readingText: String {
-        guard let date = activity.latest?.sampledAt ?? sample?.sampledAt else { return "Awaiting a reading" }
-        let prefix = paused ? "Last reading" : Date().timeIntervalSince(date) > 75 ? "Older reading" : "Updated"
-        return "\(prefix) \(date.formatted(date: .omitted, time: .shortened))"
     }
 
     // MARK: Confirmation
@@ -388,10 +365,10 @@ struct QuickActionsPopover: View {
                     Text("Try a normal Quit first if the app still responds.").font(.dsCaption).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button("Cancel") { pending = nil }.keyboardShortcut(.defaultAction)
+                    Button("Cancel") { panel = nil }.keyboardShortcut(.defaultAction)
                     Spacer()
                     Button(action.force ? "Force Quit" : "Quit", role: action.force ? .destructive : nil) {
-                        pending = nil
+                        panel = nil
                         Task { @MainActor in
                             _ = await model.terminate(action.app, force: action.force)
                             model.refresh(snapshot: activity.latest)
@@ -402,7 +379,7 @@ struct QuickActionsPopover: View {
             }
             .padding(DS.Space.xl - 4)
         }
-        .accessibilityAddTraits(.isModal).onExitCommand { pending = nil }
+        .accessibilityAddTraits(.isModal).onExitCommand { panel = nil }
     }
 }
 
@@ -478,17 +455,15 @@ private struct QuickAppRow: View {
     }
 }
 
-/// One storage finding: what it is, how big, the evidence, its risk, and one action.
-private struct StorageCard: View {
+/// One thing that needs attention: what it is, the evidence, and where to deal with it.
+struct FindingCard: View {
     let finding: StorageFinding
-    let working: Bool
     let onAct: () -> Void
 
     private var symbol: String {
         switch finding.kind {
         case .filling: "chart.line.downtrend.xyaxis"
-        case .tempProfiles: "globe"
-        case .cache: "archivebox"
+        case .clean: "sparkles"
         case .dormantApps: "app.dashed"
         case .staleScan: "clock.arrow.circlepath"
         case .leftovers: "shippingbox"
@@ -496,39 +471,10 @@ private struct StorageCard: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: DS.Space.xs) {
-            Image(systemName: symbol).foregroundStyle(finding.urgency.color)
-                .frame(width: 16).padding(.top, 1).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(finding.title).font(.dsCaptionEmphasis).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    if let size = finding.sizeText {
-                        Text(size).font(.dsCaptionEmphasis).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-                Text(finding.detail).font(.dsCaption).foregroundStyle(.secondary)
-                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
-                    .help(finding.detail)
-                HStack(spacing: 6) {
-                    // The badge describes the action. Opening a screen carries no risk, and
-                    // beside a warning a green "Safe" would read as a verdict on the problem.
-                    if finding.isOneClick { RiskBadge(risk: finding.note.risk, note: finding.note) }
-                    if let blocked = finding.blockedReason {
-                        Text(blocked).font(.dsCaption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    Button(working ? "Working…" : finding.actionTitle, action: onAct)
-                        .buttonStyle(DSButtonStyle(kind: .secondary, compact: true))
-                        .disabled(working || finding.blockedReason != nil)
-                }
-            }
+        PopupCard(symbol: symbol, tint: finding.urgency.color,
+                  background: finding.urgency == .comfortable ? DS.Palette.fill : finding.urgency.color.opacity(0.09),
+                  title: finding.title + (finding.sizeText.map { ", \($0)" } ?? ""), detail: finding.detail) {
+            Button(finding.actionTitle, action: onAct).buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).fixedSize()
         }
-        .padding(DS.Space.xs + 2)
-        .background(finding.urgency.color.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: DS.Radius.sm, style: .continuous))
-        // .contain, not .combine: combining would fold the action button into one spoken
-        // label and leave nothing a VoiceOver user could press.
-        .accessibilityElement(children: .contain)
     }
 }

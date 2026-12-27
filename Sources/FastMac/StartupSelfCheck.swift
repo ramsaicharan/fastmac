@@ -103,6 +103,9 @@ enum StartupSelfCheck {
             check("empty dict has no program", item.programPath == nil)
             check("empty dict detected as stub", item.isStub == true)
             check("stub surfaces through isOrphan", item.isOrphan == true)
+            var off = item
+            off.launchctlDisabled = true
+            check("advice to turn off covers what is on, never what is already off", item.isLeftOn && !off.isLeftOn && off.isOrphan)
             let rating = Impact.rate(item)
             check("stub rated Low", rating.level == .low, rating.level.rawValue)
         }

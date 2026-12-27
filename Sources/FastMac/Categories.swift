@@ -1,33 +1,30 @@
 import Foundation
 
-// MARK: - Category analyzers
+// MARK: - Things worth checking
 //
-// Deeper, more specific analyzers than the generic tree view or Analysis.quickWins():
-// each one explains *what* a chunk of disk is (an iOS backup, a Chrome profile, a stale
-// node_modules) rather than just reporting a folder's size. Findings are staged through
-// the same `onStage` closure the host view wires to AppStore.stage(_:reason:) — nothing
-// here ever deletes. Safety.canDelete is still the gate at purge time; this file does not
-// bypass it and does not need to duplicate it, since staging is not deletion.
+// What is big, but only you can judge: a phone backup, an old project's packages, a disk
+// image. Each finding says what it is and what removing it costs. Nothing here is ever
+// ticked for you, and none of it is deleted without the confirmation in `DeleteSheet`.
+//
+// What rebuilds itself, and can go without a decision, lives in `Cleaner` instead.
 
 struct CategoryFinding: Identifiable, Hashable {
     let id: String
     let title: String
     let detail: String
     let paths: [String]
-    let size: Int64            // allocated bytes on disk — the headline number
+    let size: Int64            // allocated bytes on disk, the headline number
     let logicalSize: Int64?    // set only when it materially exceeds `size` (sparse files)
-    let tier: String           // "safe" | "review"
     let ageDays: Int?
 
     init(id: String, title: String, detail: String, paths: [String], size: Int64,
-         logicalSize: Int64? = nil, tier: String, ageDays: Int? = nil) {
+         logicalSize: Int64? = nil, ageDays: Int? = nil) {
         self.id = id
         self.title = title
         self.detail = detail
         self.paths = paths
         self.size = size
         self.logicalSize = (logicalSize != nil && logicalSize! > size) ? logicalSize : nil
-        self.tier = tier
         self.ageDays = ageDays
     }
 }
@@ -72,7 +69,7 @@ enum Categories {
         return .ok
     }
 
-    // MARK: 1. iOS device backups
+    // MARK: 1. iPhone and iPad backups
 
     static func iosBackups() -> CategoryGroup {
         let t0 = Date()
@@ -108,343 +105,183 @@ enum Categories {
                     let ageDays = lastBackup.map {
                         max(0, Int(Date().timeIntervalSince($0) / 86400))
                     }
-                    let ageText = ageDays.map { "\($0)d ago" } ?? "backup date unknown"
+                    let ageText = ageDays.map { $0 == 0 ? "today" : "\($0) day\($0 == 1 ? "" : "s") ago" } ?? "on an unknown date"
                     findings.append(CategoryFinding(
                         id: dir,
-                        title: productType.isEmpty ? deviceName : "\(deviceName) — \(productType)",
-                        detail: "iOS device backup, last backed up \(ageText). If this device was sold, upgraded, or lost, the backup usually outlives it.",
-                        paths: [dir], size: size, tier: "review", ageDays: ageDays))
+                        title: productType.isEmpty ? deviceName : "\(deviceName) (\(productType))",
+                        detail: "Last backed up \(ageText). This may be the only copy of what was on the device.",
+                        paths: [dir], size: size, ageDays: ageDays))
                 }
             } else {
                 unreadable.append(base)
             }
         }
         return CategoryGroup(
-            id: "ios-backups", name: "iOS Device Backups", icon: "iphone",
-            explanation: "Full local backups under MobileSync. A phone you no longer own can leave 10–50 GB behind indefinitely.",
+            id: "ios-backups", name: "iPhone and iPad backups", icon: "iphone",
+            explanation: "Backups Finder made on this Mac, including ones for devices you no longer own.",
             findings: findings.sorted { $0.size > $1.size },
             unreadablePaths: unreadable, elapsed: Date().timeIntervalSince(t0))
     }
 
-    // MARK: 2. Mail
+    // MARK: 2. Developer data that does not come back by itself
 
-    static func mail() -> CategoryGroup {
-        let t0 = Date()
-        var findings: [CategoryFinding] = []
-        var unreadable: [String] = []
-        let fm = FileManager.default
+    struct DevDataDef { let name: String; let relPaths: [String]; let cost: String }
 
-        let roots: [(path: String, label: String)] = [
-            (home + "/Library/Mail", "Mail"),
-            (home + "/Library/Containers/com.apple.mail/Data/Library/Mail",
-             "Mail (sandboxed container copy)"),
-        ]
-        for (base, label) in roots {
-            switch readStatus(base) {
-            case .missing: continue
-            case .denied: unreadable.append(base)
-            case .ok:
-                if let entries = try? fm.contentsOfDirectory(atPath: base) {
-                    if entries.filter({ !$0.hasPrefix(".") }).isEmpty { continue }
-                    for e in entries.sorted() where !e.hasPrefix(".") {
-                        let full = base + "/" + e
-                        let size = Analysis.sizeOf(full)
-                        guard size >= 5 << 20 else { continue }
-                        findings.append(CategoryFinding(
-                            id: full, title: "\(label) — \(e)",
-                            detail: "Local Mail store (messages, envelope index, downloaded attachments). Deleting loses offline copies not re-fetchable without a full re-sync from the server.",
-                            paths: [full], size: size, tier: "review"))
-                    }
-                } else {
-                    unreadable.append(base)
-                }
-            }
-        }
-        return CategoryGroup(
-            id: "mail", name: "Mail", icon: "envelope",
-            explanation: "Downloaded attachments and the envelope index Mail.app keeps locally, per account.",
-            findings: findings.sorted { $0.size > $1.size },
-            unreadablePaths: unreadable, elapsed: Date().timeIntervalSince(t0))
-    }
-
-    // MARK: 3. Browser profiles
-
-    private struct ChromiumVendor { let browser: String; let rel: String }
-    private static let chromiumVendors: [ChromiumVendor] = [
-        .init(browser: "Chrome", rel: "Google/Chrome"),
-        .init(browser: "Brave", rel: "BraveSoftware/Brave-Browser"),
-        .init(browser: "Edge", rel: "Microsoft Edge"),
-        .init(browser: "Arc", rel: "Arc/User Data"),
-        .init(browser: "Vivaldi", rel: "Vivaldi"),
-        .init(browser: "Chromium", rel: "Chromium"),
-    ]
-    static let chromiumCacheNames: Set<String> =
-        ["Cache", "Code Cache", "GPUCache", "Media Cache", "DawnCache", "GrShaderCache"]
-    static let firefoxCacheNames: Set<String> =
-        ["cache2", "startupCache", "shader-cache", "OfflineCache"]
-
-    static func browserProfiles() -> CategoryGroup {
-        let t0 = Date()
-        var findings: [CategoryFinding] = []
-        var unreadable: [String] = []
-        let fm = FileManager.default
-
-        for vendor in chromiumVendors {
-            let base = home + "/Library/Application Support/" + vendor.rel
-            switch readStatus(base) {
-            case .missing: continue
-            case .denied: unreadable.append(base); continue
-            case .ok: break
-            }
-            guard let entries = try? fm.contentsOfDirectory(atPath: base) else {
-                unreadable.append(base); continue
-            }
-            for e in entries.sorted() {
-                let profileDir = base + "/" + e
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: profileDir, isDirectory: &isDir), isDir.boolValue,
-                      fm.fileExists(atPath: profileDir + "/Preferences")
-                else { continue }
-                let profileName = chromiumProfileName(profileDir) ?? e
-                findings.append(contentsOf: splitProfile(
-                    profileDir: profileDir, browser: vendor.browser, profileName: profileName,
-                    cacheNames: chromiumCacheNames,
-                    externalCache: home + "/Library/Caches/" + vendor.rel + "/" + e))
-            }
-        }
-
-        let ffBase = home + "/Library/Application Support/Firefox/Profiles"
-        switch readStatus(ffBase) {
-        case .missing: break
-        case .denied: unreadable.append(ffBase)
-        case .ok:
-            if let entries = try? fm.contentsOfDirectory(atPath: ffBase) {
-                for e in entries.sorted() {
-                    let profileDir = ffBase + "/" + e
-                    var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: profileDir, isDirectory: &isDir), isDir.boolValue
-                    else { continue }
-                    findings.append(contentsOf: splitProfile(
-                        profileDir: profileDir, browser: "Firefox", profileName: e,
-                        cacheNames: firefoxCacheNames,
-                        externalCache: home + "/Library/Caches/Firefox/Profiles/" + e))
-                }
-            } else {
-                unreadable.append(ffBase)
-            }
-        }
-
-        let safariBase = home + "/Library/Safari"
-        switch readStatus(safariBase) {
-        case .missing: break
-        case .denied: unreadable.append(safariBase)
-        case .ok:
-            let size = Analysis.sizeOf(safariBase)
-            if size >= 1 << 20 {
-                findings.append(CategoryFinding(
-                    id: safariBase, title: "Safari — profile data",
-                    detail: "History, bookmarks, saved logins, tab/session state, extensions.",
-                    paths: [safariBase], size: size, tier: "review"))
-            }
-        }
-        let safariCache = home + "/Library/Caches/com.apple.Safari"
-        if case .ok = readStatus(safariCache) {
-            let size = Analysis.sizeOf(safariCache)
-            if size >= 1 << 20 {
-                findings.append(CategoryFinding(
-                    id: safariCache, title: "Safari — cache",
-                    detail: "Rebuilt automatically as pages are revisited.",
-                    paths: [safariCache], size: size, tier: "safe"))
-            }
-        }
-
-        return CategoryGroup(
-            id: "browsers", name: "Browser Profiles", icon: "globe",
-            explanation: "Chrome/Brave/Edge/Arc profile by profile, plus Safari and Firefox. Cache regenerates on its own; profile data is real history, logins and cookies.",
-            findings: findings.sorted { $0.size > $1.size },
-            unreadablePaths: unreadable, elapsed: Date().timeIntervalSince(t0))
-    }
-
-    static func chromiumProfileName(_ profileDir: String) -> String? {
-        guard let data = FileManager.default.contents(atPath: profileDir + "/Preferences"),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let profile = obj["profile"] as? [String: Any],
-              let name = profile["name"] as? String, !name.isEmpty
-        else { return nil }
-        return name
-    }
-
-    /// Splits one browser profile directory into a "cache" finding (safe) and a
-    /// "profile data" finding (review) — never a single blended number that hides which
-    /// half is regenerable.
-    static func splitProfile(profileDir: String, browser: String, profileName: String,
-                             cacheNames: Set<String>, externalCache: String) -> [CategoryFinding] {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: profileDir)
-        else { return [] }
-        var cachePaths: [String] = []
-        var dataPaths: [String] = []
-        for e in entries {
-            let full = profileDir + "/" + e
-            if cacheNames.contains(e) { cachePaths.append(full) } else { dataPaths.append(full) }
-        }
-        if FileManager.default.fileExists(atPath: externalCache) { cachePaths.append(externalCache) }
-
-        var out: [CategoryFinding] = []
-        let cacheSize = cachePaths.reduce(Int64(0)) { $0 + Analysis.sizeOf($1) }
-        if cacheSize >= 1 << 20 {
-            out.append(CategoryFinding(
-                id: profileDir + "#cache", title: "\(browser) · \(profileName) — cache",
-                detail: "Rebuilt automatically as pages are revisited.",
-                paths: cachePaths, size: cacheSize, tier: "safe"))
-        }
-        let dataSize = dataPaths.reduce(Int64(0)) { $0 + Analysis.sizeOf($1) }
-        if dataSize >= 1 << 20 {
-            out.append(CategoryFinding(
-                id: profileDir + "#data", title: "\(browser) · \(profileName) — profile data",
-                detail: "History, cookies, saved logins, bookmarks, extensions, IndexedDB. Deleting signs you out and clears history for this profile only.",
-                paths: dataPaths, size: dataSize, tier: "review"))
-        }
-        return out
-    }
-
-    // MARK: 4. Developer caches by ecosystem
-
-    struct DevCacheDef { let ecosystem: String; let name: String; let relPaths: [String]
-                          let tier: String; let cost: String }
-
-    static let devCacheDefs: [DevCacheDef] = [
-        .init(ecosystem: "Xcode", name: "DerivedData",
-              relPaths: ["/Library/Developer/Xcode/DerivedData"], tier: "safe",
-              cost: "rebuild — regenerated on the next build"),
-        .init(ecosystem: "Xcode", name: "Archives",
-              relPaths: ["/Library/Developer/Xcode/Archives"], tier: "review",
-              cost: "these are your only local copy of past release builds and dSYMs"),
-        .init(ecosystem: "Xcode", name: "iOS DeviceSupport",
-              relPaths: ["/Library/Developer/Xcode/iOS DeviceSupport"], tier: "safe",
-              cost: "re-downloaded automatically the next time that iOS version connects"),
-        .init(ecosystem: "Xcode", name: "Simulator devices",
-              relPaths: ["/Library/Developer/CoreSimulator/Devices"], tier: "review",
-              cost: "deletes installed simulators and their app data (runtimes stay)"),
-        .init(ecosystem: "Xcode", name: "Simulator caches",
-              relPaths: ["/Library/Developer/CoreSimulator/Caches"], tier: "safe",
-              cost: "rebuild — regenerated the next time a simulator boots"),
-        .init(ecosystem: "Docker", name: "Docker Desktop data",
-              relPaths: ["/Library/Containers/com.docker.docker/Data"], tier: "review",
-              cost: "images/build cache re-download or rebuild, but named volumes hold real data and are lost"),
-        .init(ecosystem: "npm", name: "npm cache",
-              relPaths: ["/.npm/_cacache", "/.npm/_npx"], tier: "safe",
-              cost: "re-download on the next install"),
-        .init(ecosystem: "pnpm", name: "pnpm store",
-              relPaths: ["/Library/pnpm/store", "/.pnpm-store", "/Library/Caches/pnpm"],
-              tier: "safe", cost: "re-download — pnpm rebuilds its content-addressable store"),
-        .init(ecosystem: "Yarn", name: "Yarn cache",
-              relPaths: ["/Library/Caches/Yarn", "/.yarn/cache"], tier: "safe",
-              cost: "re-download on the next install"),
-        .init(ecosystem: "pip", name: "pip cache",
-              relPaths: ["/Library/Caches/pip", "/.cache/pip"], tier: "safe",
-              cost: "re-download on the next install"),
-        .init(ecosystem: "Poetry", name: "Poetry cache",
-              relPaths: ["/Library/Caches/pypoetry"], tier: "safe",
-              cost: "re-download on the next install"),
-        .init(ecosystem: "conda", name: "package cache",
-              relPaths: ["/opt/anaconda3/pkgs", "/opt/miniconda3/pkgs",
-                         "/miniconda3/pkgs", "/.conda/pkgs"], tier: "safe",
-              cost: "re-download on the next install"),
-        .init(ecosystem: "Gradle", name: "build caches",
-              relPaths: ["/.gradle/caches"], tier: "safe",
-              cost: "re-download/rebuild on the next build"),
-        .init(ecosystem: "Gradle", name: "wrapper distributions",
-              relPaths: ["/.gradle/wrapper/dists"], tier: "safe",
-              cost: "re-download on the next build"),
-        .init(ecosystem: "Maven", name: "local repository",
-              relPaths: ["/.m2/repository"], tier: "safe",
-              cost: "re-download on the next build"),
-        .init(ecosystem: "Go", name: "module & build cache",
-              relPaths: ["/go/pkg/mod", "/Library/Caches/go-build"], tier: "safe",
-              cost: "re-download/rebuild on the next `go build`"),
-        .init(ecosystem: "Cargo", name: "registry & git cache",
-              relPaths: ["/.cargo/registry", "/.cargo/git"], tier: "safe",
-              cost: "re-download on the next `cargo build`"),
-        .init(ecosystem: "CocoaPods", name: "pod cache",
-              relPaths: ["/Library/Caches/CocoaPods"], tier: "safe",
-              cost: "re-download on the next `pod install`"),
-        .init(ecosystem: "Homebrew", name: "download cache",
-              relPaths: ["/Library/Caches/Homebrew"], tier: "safe",
-              cost: "re-download on the next `brew install`"),
-        .init(ecosystem: "Flutter/Dart", name: "pub package cache",
-              relPaths: ["/.pub-cache"], tier: "safe",
-              cost: "re-download on the next `pub get` / `flutter pub get`"),
+    static let devDataDefs: [DevDataDef] = [
+        .init(name: "Xcode archives", relPaths: ["/Library/Developer/Xcode/Archives"],
+              cost: "These are your only local copies of past release builds and their crash symbols."),
+        .init(name: "iPhone and iPad simulators", relPaths: ["/Library/Developer/CoreSimulator/Devices"],
+              cost: "Removes the simulators and everything saved in them. Xcode can make new, empty ones."),
+        .init(name: "Docker data", relPaths: ["/Library/Containers/com.docker.docker/Data"],
+              cost: "Images download again, but data stored in Docker volumes is lost. Quit Docker first."),
+        .init(name: "Programs started with npx", relPaths: ["/.npm/_npx"],
+              cost: "They download again when next used. A tool or Claude connector running from here now can fail until it is restarted."),
+        .init(name: "Programs started with uvx, and uv downloads", relPaths: ["/.cache/uv"],
+              cost: "They download again when next used. A tool running from here now can fail until it is restarted."),
+        .init(name: "Test browsers (Playwright, Puppeteer)", relPaths: ["/Library/Caches/ms-playwright", "/.cache/puppeteer"],
+              cost: "Browser tests fail until you install the browsers again."),
+        .init(name: "Poetry environments", relPaths: ["/Library/Caches/pypoetry/virtualenvs"],
+              cost: "Each project needs `poetry install` before it runs again."),
+        .init(name: "Maven repository", relPaths: ["/.m2/repository"],
+              cost: "Downloads again, except packages you built and installed on this Mac."),
+        .init(name: "Conda packages", relPaths: ["/opt/anaconda3/pkgs", "/opt/miniconda3/pkgs", "/miniconda3/pkgs", "/.conda/pkgs"],
+              cost: "Downloads again. Environments on another disk can stop working."),
+        .init(name: "Dart and Flutter packages", relPaths: ["/.pub-cache"],
+              cost: "Downloads again, but tools you activated globally need activating again."),
+        .init(name: "AI models from Hugging Face", relPaths: ["/.cache/huggingface"],
+              cost: "Large downloads. Models you trained or changed yourself do not come back."),
     ]
 
-    static func devCaches() -> CategoryGroup {
+    static func developerData(home: String = Categories.home, minimumBytes: Int64 = 100 << 20) -> CategoryGroup {
         let t0 = Date()
         var findings: [CategoryFinding] = []
         var unreadable: [String] = []
-        var covered: [String] = []
-
-        for def in devCacheDefs {
+        for def in devDataDefs {
             var paths: [String] = []
             for rel in def.relPaths {
-                let p = home + rel
-                switch readStatus(p) {
-                case .ok: paths.append(p)
-                case .denied: unreadable.append(p)
+                switch readStatus(home + rel) {
+                case .ok: paths.append(home + rel)
+                case .denied: unreadable.append(home + rel)
                 case .missing: continue
                 }
             }
             guard !paths.isEmpty else { continue }
-            let size = paths.reduce(Int64(0)) { $0 + Analysis.sizeOf($1, excluding: covered) }
-            guard size >= 5 << 20 else { continue }
-            covered.append(contentsOf: paths)
-            findings.append(CategoryFinding(
-                id: def.ecosystem + "/" + def.name, title: "\(def.ecosystem) — \(def.name)",
-                detail: "Deleting costs: \(def.cost).", paths: paths, size: size, tier: def.tier))
+            let size = paths.reduce(Int64(0)) { $0 + Analysis.sizeOf($1) }
+            guard size >= minimumBytes else { continue }
+            findings.append(CategoryFinding(id: "dev/" + def.name, title: def.name, detail: def.cost, paths: paths, size: size))
         }
         return CategoryGroup(
-            id: "dev-caches", name: "Developer Caches", icon: "hammer",
-            explanation: "Per-ecosystem package/build caches. Every \"safe\" entry regenerates from a manifest; \"review\" entries can hold data with no source to rebuild from.",
+            id: "dev-data", name: "Developer data", icon: "hammer",
+            explanation: "Big folders your tools made that do not simply come back.",
             findings: findings.sorted { $0.size > $1.size },
             unreadablePaths: unreadable, elapsed: Date().timeIntervalSince(t0))
     }
 
-    // MARK: 5. Stale project build output
+    // MARK: 3. Packages and build output of projects nobody is working on
 
-    static let buildOutputNames: Set<String> =
-        ["node_modules", ".venv", "venv", "build", "target", ".next", "dist", "__pycache__"]
-    /// Regenerable without a rebuild step of its own — pure caches/dependency dirs.
-    static let regenerableBuildNames: Set<String> = ["node_modules", ".venv", "venv", "__pycache__"]
+    /// Folder name → files that must sit beside it.
+    static let buildOutput: [String: [String]] = [
+        "node_modules": ["package.json"], ".next": ["package.json"],
+        "dist": ["package.json", "pyproject.toml", "setup.py"],
+        "build": ["package.json", "pyproject.toml", "setup.py", "CMakeLists.txt", "build.gradle", "build.gradle.kts", "Package.swift", "pubspec.yaml"],
+        "target": ["Cargo.toml", "pom.xml", "build.sbt"],
+        ".venv": [], "venv": [],                    // recognised by the pyvenv.cfg inside instead
+    ]
     private static let staleWalkSkipNames: Set<String> =
         ["Library", ".Trash", "Pictures", "Movies", "Music", "Public", "Applications", ".git"]
 
-    static func kindDetail(_ name: String) -> String {
-        switch name {
-        case "node_modules": return "npm/yarn/pnpm dependencies — reinstall with the project's package manager."
-        case ".venv", "venv": return "Python virtual environment — recreate with `python -m venv` and reinstall requirements."
-        case "__pycache__": return "Compiled Python bytecode — regenerated automatically on next run."
-        case "build": return "Generic build output — rebuild from source."
-        case "target": return "Cargo/Maven/Gradle build output — rebuild from source."
-        case ".next": return "Next.js build cache/output — regenerated by `next build`."
-        case "dist": return "Bundled/distribution output — rebuild with the project's build command."
-        default: return "Build output."
-        }
+    static func isBuildOutput(_ name: String, in dir: String) -> Bool {
+        guard let evidence = buildOutput[name] else { return false }
+        func exists(_ file: String) -> Bool { FileManager.default.fileExists(atPath: dir + "/" + file) }
+        if evidence.isEmpty { return exists(name + "/pyvenv.cfg") }
+        guard evidence.contains(where: exists) else { return false }
+        // Ordinary words. Many projects keep their own scripts in "build", so these count only
+        // when git leaves them out, or when Cargo marked the folder as its cache.
+        guard ["build", "dist", "target"].contains(name) else { return true }
+        return exists(name + "/CACHEDIR.TAG") || isIgnoredByGit(name, in: dir)
     }
 
-    /// Prunes the walk: once a directory named e.g. `node_modules` is matched, its
-    /// contents are measured with a single stat walk (Analysis.sizeOf) and the traversal
-    /// never descends into it looking for further matches — a workspace's nested
-    /// `node_modules/**/node_modules` would otherwise multiply the work many times over.
-    static func staleBuildOutput(root: String? = nil, staleDays: Int = 30,
-                                 timeBudget: TimeInterval = 12, maxDirsVisited: Int = 150_000)
+    /// Does a .gitignore name this folder outright? Only the plainest lines count, and the
+    /// answer is no when a line takes something back out, or when there is no repository.
+    static func isIgnoredByGit(_ name: String, in dir: String) -> Bool {
+        var folder = dir, path = name, found = false
+        for _ in 0..<8 {
+            for line in ((try? String(contentsOfFile: folder + "/.gitignore", encoding: .utf8)) ?? "").split(whereSeparator: \.isNewline) {
+                var rule = line.trimmingCharacters(in: .whitespaces)
+                if rule.hasPrefix("!"), rule.contains(name) || rule.contains("*") { return false }
+                var anywhere = !rule.dropLast().contains("/")               // "dist" and "dist/", at any depth
+                if rule.hasPrefix("**/") { rule.removeFirst(3); anywhere = true }
+                if rule.hasPrefix("/") { rule.removeFirst() }
+                for end in ["/**", "/*", "/"] where rule.hasSuffix(end) { rule.removeLast(end.count); break }
+                if rule == path || (anywhere && rule == name) { found = true }
+            }
+            if FileManager.default.fileExists(atPath: folder + "/.git") { return found }
+            let parent = (folder as NSString).deletingLastPathComponent
+            if parent == folder || folder == home || parent == "/" { return false }
+            path = (folder as NSString).lastPathComponent + "/" + path
+            folder = parent
+        }
+        return false
+    }
+
+    /// Was anything in this project edited, or committed, since `cutoff`? A dependency
+    /// folder's own date only moves on an install, so a project in daily use can have a
+    /// node_modules that looks months old. Judge the project, not the folder.
+    static func workedOn(_ dir: String, since cutoff: Date, limit: Int = 4_000) -> Bool {
+        let after = cutoff.timeIntervalSince1970
+        func isRecent(_ path: String) -> Bool {
+            var st = stat()
+            return lstat(path, &st) == 0 && TimeInterval(st.st_mtimespec.tv_sec) >= after
+        }
+        var root = dir
+        for _ in 0..<6 {                            // a package inside a bigger repository
+            let git = root + "/.git"
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: git, isDirectory: &isDir) {
+                var store = git
+                if !isDir.boolValue, let text = try? String(contentsOfFile: git, encoding: .utf8), text.hasPrefix("gitdir: ") {
+                    store = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if ["index", "HEAD", "logs/HEAD"].contains(where: { isRecent(store + "/" + $0) }) { return true }
+                break
+            }
+            let parent = (root as NSString).deletingLastPathComponent
+            if parent == root || parent == home || parent == "/" { break }
+            root = parent
+        }
+        var seen = 0
+        var queue = [dir]
+        while let next = queue.popLast(), seen < limit {
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: next) else { continue }
+            for entry in entries where entry != ".DS_Store" && entry != ".git" && entry != "node_modules" && !isBuildOutput(entry, in: next) {
+                seen += 1
+                let path = next + "/" + entry
+                var st = stat()
+                guard lstat(path, &st) == 0 else { continue }
+                if TimeInterval(st.st_mtimespec.tv_sec) >= after { return true }
+                if (st.st_mode & S_IFMT) == S_IFDIR, !entry.hasPrefix(".") { queue.append(path) }
+            }
+        }
+        return false
+    }
+
+    /// One finding per project. The walk stops at each match: it never goes looking for a
+    /// `node_modules` inside a `node_modules`.
+    static func staleBuildOutput(root: String? = nil, staleDays: Int = 60, minimumBytes: Int64 = 50 << 20,
+                                 timeBudget: TimeInterval = 12, maxDirsVisited: Int = 150_000, now: Date = Date())
         -> CategoryGroup {
         let t0 = Date()
         let start = URL(fileURLWithPath: root ?? home).standardizedFileURL.path
-        var findings: [CategoryFinding] = []
+        let cutoff = now.addingTimeInterval(-Double(staleDays) * 86_400)
+        var found: [String: [String]] = [:]         // project folder → what can go
         var visited = 0
+        var truncated = false
         var stack: [String] = [start]
 
         while let dir = stack.popLast() {
-            if visited >= maxDirsVisited { break }
-            if visited % 256 == 0, Date().timeIntervalSince(t0) > timeBudget { break }
+            if visited >= maxDirsVisited || (visited % 256 == 0 && Date().timeIntervalSince(t0) > timeBudget) {
+                truncated = true; break
+            }
             visited += 1
             guard let d = opendir(dir) else { continue }
             defer { closedir(d) }
@@ -463,119 +300,104 @@ enum Categories {
                     if lstat(dir + "/" + name, &st) == 0 { isDir = (st.st_mode & S_IFMT) == S_IFDIR }
                 }
                 guard isDir else { continue }
-                if name.hasPrefix(".") && name != ".venv" && name != ".next" { continue }
-                let full = dir == "/" ? "/" + name : dir + "/" + name
-
-                if buildOutputNames.contains(name) {
-                    var st = stat()
-                    guard lstat(full, &st) == 0 else { continue }
-                    let mtime = TimeInterval(st.st_mtimespec.tv_sec)
-                    let ageDays = max(0, Int((Date().timeIntervalSince1970 - mtime) / 86400))
-                    guard ageDays >= staleDays else { continue }        // still active — leave it
-                    let size = Analysis.sizeOf(full)
-                    guard size >= 1 << 20 else { continue }
-                    let project = (dir as NSString).lastPathComponent
-                    findings.append(CategoryFinding(
-                        id: full, title: "\(name) — \(project)",
-                        detail: "\(kindDetail(name)) Untouched for \(ageDays)d.",
-                        paths: [full], size: size,
-                        tier: regenerableBuildNames.contains(name) ? "safe" : "review",
-                        ageDays: ageDays))
-                    continue    // pruned: never descend into a matched directory
+                if buildOutput[name] != nil {
+                    if isBuildOutput(name, in: dir) { found[dir, default: []].append(dir + "/" + name); continue }
+                    if name.hasPrefix(".") || name == "node_modules" { continue }
                 }
-                if staleWalkSkipNames.contains(name) { continue }
-                stack.append(full)
+                if name.hasPrefix(".") || staleWalkSkipNames.contains(name) { continue }
+                stack.append(dir == "/" ? "/" + name : dir + "/" + name)
             }
         }
+
+        var findings: [CategoryFinding] = []
+        for (project, paths) in found where !workedOn(project, since: cutoff) {
+            let size = paths.reduce(Int64(0)) { $0 + Analysis.sizeOf($1) }
+            guard size >= minimumBytes else { continue }
+            let names = paths.map { ($0 as NSString).lastPathComponent }.sorted()
+            findings.append(CategoryFinding(
+                id: project + "#build", title: (project as NSString).lastPathComponent,
+                detail: "\(ListFormatter.localizedString(byJoining: names)) in a project nobody has edited for \(staleDays)+ days. Reinstall or rebuild if you open it again.",
+                paths: paths.sorted(), size: size))
+        }
         return CategoryGroup(
-            id: "stale-build", name: "Stale Build Output", icon: "wrench.and.screwdriver",
-            explanation: "node_modules, venvs, build/dist/target/.next folders not touched in \(staleDays)+ days, named by the project that owns them.",
+            id: "stale-build", name: "Projects you stopped working on", icon: "wrench.and.screwdriver",
+            explanation: "Installed packages and build output only. The projects’ own files stay.\(truncated ? " The time limit was reached, so some folders were not looked at." : "")",
             findings: findings.sorted { $0.size > $1.size },
             unreadablePaths: [], elapsed: Date().timeIntervalSince(t0))
     }
 
-    // MARK: 6. Old installers
+    // MARK: 4. Installers for apps you already have
 
-    static func oldInstallers() -> CategoryGroup {
+    /// Disk images and packages only. A .zip in Downloads is as likely to be someone's
+    /// photos or a client's files as an installer, so zips are never listed here.
+    static let installerExtensions: Set<String> = ["dmg", "pkg", "xip"]
+
+    static func oldInstallers(folder: String? = nil, installed: [String]? = nil,
+                              minimumBytes: Int64 = 5 << 20, now: Date = Date()) -> CategoryGroup {
         let t0 = Date()
-        let downloads = home + "/Downloads"
+        let downloads = folder ?? home + "/Downloads"
         var findings: [CategoryFinding] = []
         var unreadable: [String] = []
-        let fm = FileManager.default
-
         switch readStatus(downloads) {
         case .missing: break
         case .denied: unreadable.append(downloads)
         case .ok:
-            let installed = installedAppNames()
-            if let entries = try? fm.contentsOfDirectory(atPath: downloads) {
-                for e in entries {
-                    let ext = (e as NSString).pathExtension.lowercased()
-                    guard ["dmg", "pkg", "zip"].contains(ext) else { continue }
-                    let full = downloads + "/" + e
-                    var st = stat()
-                    guard lstat(full, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-                    let size = Int64(st.st_blocks) * 512
-                    guard size >= 5 << 20 else { continue }
-                    let mtime = TimeInterval(st.st_mtimespec.tv_sec)
-                    let ageDays = max(0, Int((Date().timeIntervalSince1970 - mtime) / 86400))
-                    let stem = installerStem(e)
-                    let matched = installed.first { appNameMatches($0, stem) }
-                    let tier = matched != nil ? "safe" : "review"
-                    let detail = matched != nil
-                        ? "A matching app, \"\(matched!)\", is already in /Applications — this installer is likely redundant."
-                        : "No matching app found in /Applications. Keep it if you might need to reinstall."
-                    findings.append(CategoryFinding(
-                        id: full, title: e, detail: detail, paths: [full], size: size,
-                        tier: tier, ageDays: ageDays))
-                }
-            } else {
-                unreadable.append(downloads)
+            let installed = installed ?? installedAppNames()
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: downloads) else {
+                unreadable.append(downloads); break
+            }
+            for e in entries where installerExtensions.contains((e as NSString).pathExtension.lowercased()) {
+                let full = downloads + "/" + e
+                var st = stat()
+                guard lstat(full, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+                let allocated = Int64(st.st_blocks) * 512
+                guard allocated >= minimumBytes else { continue }
+                let age = max(0, Int((now.timeIntervalSince1970 - TimeInterval(st.st_mtimespec.tv_sec)) / 86400))
+                let match = installed.first { installerMatches(app: $0, filename: e) }
+                findings.append(CategoryFinding(
+                    id: full, title: e,
+                    detail: match.map { "\($0) is installed. You need this file only to install it again without downloading." }
+                        ?? "No installed app has this exact name. Keep it if you still plan to install it.",
+                    paths: [full], size: CloneSize.reclaimable(allocated: allocated, name: full), ageDays: age))
             }
         }
         return CategoryGroup(
-            id: "old-installers", name: "Old Installers", icon: "shippingbox",
-            explanation: ".dmg/.pkg/.zip installers in Downloads, checked against what's already in /Applications.",
+            id: "old-installers", name: "Installers in Downloads", icon: "shippingbox",
+            explanation: "Disk images and packages, checked against the apps you have.",
             findings: findings.sorted { $0.size > $1.size },
             unreadablePaths: unreadable, elapsed: Date().timeIntervalSince(t0))
     }
 
-    /// Strips a trailing version-ish suffix so "Google Chrome-131.0.6778.109.dmg" lines
-    /// up with the installed app "Google Chrome". Deliberately conservative — a miss just
-    /// means the installer is filed under "review" instead of "safe".
+    /// "Google Chrome-131.0.6778.109 (1).dmg" → "googlechrome".
     static func installerStem(_ filename: String) -> String {
         var s = (filename as NSString).deletingPathExtension
-        s = s.replacingOccurrences(of: #"[-_ ]v?\d+(\.\d+)+.*$"#, with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: #"\s*\(\d+\)$"#, with: "", options: .regularExpression)
-        return s.trimmingCharacters(in: .whitespaces)
+        s = s.replacingOccurrences(of: #"[-_ ]v?\d+(\.\d+)*([-_ .].*)?$"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"[-_ ](mac(os)?|osx|darwin|arm64|aarch64|x64|x86_64|intel|universal|installer|setup)(?=$|[-_ .])"#,
+                                   with: "", options: [.regularExpression, .caseInsensitive])
+        return s.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// The whole name must match. "Note.dmg" is not an installer for "Notes".
+    static func installerMatches(app: String, filename: String) -> Bool {
+        let stem = installerStem(filename)
+        return stem.count > 1 && stem == app.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
     static func installedAppNames() -> [String] {
-        let fm = FileManager.default
-        var names: [String] = []
-        for root in ["/Applications", home + "/Applications"] {
-            if let entries = try? fm.contentsOfDirectory(atPath: root) {
-                names.append(contentsOf: entries.filter { $0.hasSuffix(".app") }
-                    .map { ($0 as NSString).deletingPathExtension })
-            }
+        ["/Applications", home + "/Applications"].flatMap { root in
+            ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? [])
+                .filter { $0.hasSuffix(".app") }.map { ($0 as NSString).deletingPathExtension }
         }
-        return names
     }
 
-    static func appNameMatches(_ appName: String, _ stem: String) -> Bool {
-        let a = appName.lowercased().replacingOccurrences(of: " ", with: "")
-        let b = stem.lowercased().replacingOccurrences(of: " ", with: "")
-        guard a.count > 2, b.count > 2 else { return false }
-        return a.contains(b) || b.contains(a)
-    }
-
-    // MARK: 7. Sparse-file honesty
+    // MARK: 5. Virtual machine disks
 
     static func sparseDescription(logical: Int64, allocated: Int64) -> String {
         if logical > allocated * 2 {
-            return "Sparse — reports \(fmt(logical)) logical but only \(fmt(allocated)) is actually written to disk. The gap is not reclaimable by deleting other files."
+            return "Finder shows \(fmt(logical)), but it uses \(fmt(allocated)). Deleting it removes everything inside the virtual machine."
         }
-        return "Disk image, mostly full — \(fmt(logical)) logical, \(fmt(allocated)) allocated."
+        return "Deleting it removes everything inside the virtual machine."
     }
 
     private static let sparseVMDirs: [String] = [
@@ -612,11 +434,12 @@ enum Categories {
             findings.append(CategoryFinding(
                 id: path, title: (path as NSString).lastPathComponent,
                 detail: sparseDescription(logical: logical, allocated: allocated),
-                paths: [path], size: allocated, logicalSize: logical, tier: "review"))
+                paths: [path], size: CloneSize.reclaimable(allocated: allocated, name: path),
+                logicalSize: logical))
         }
         return CategoryGroup(
-            id: "sparse-files", name: "VM & Disk Images", icon: "externaldrive.badge.questionmark",
-            explanation: "Docker/Parallels/UTM disk images. These headline allocated bytes, not the inflated logical size sparse files report.",
+            id: "sparse-files", name: "Virtual machine disks", icon: "externaldrive",
+            explanation: "Docker, Parallels and UTM disks. Sizes are what they really use, not the larger figure Finder shows.",
             findings: findings.sorted { $0.size > $1.size },
             unreadablePaths: unreadable, elapsed: Date().timeIntervalSince(t0))
     }
@@ -645,20 +468,19 @@ enum Categories {
 
     // MARK: sweep
 
-    static func sweep(root: String? = nil) -> [CategoryGroup] {
-        [
-            iosBackups(),
-            mail(),
-            browserProfiles(),
-            devCaches(),
-            staleBuildOutput(root: root),
-            oldInstallers(),
-            sparseFiles(),
-            projectLeftovers(),
-        ]
-    }
+    typealias Analyzer = (id: String, run: @Sendable () -> CategoryGroup)
 
-    // MARK: 8. Project leftovers
+    /// Every group, slowest last, so a screen can show each one as soon as it is ready.
+    static let analyzers: [Analyzer] = [
+        ("ios-backups", { iosBackups() }),
+        ("old-installers", { oldInstallers() }),
+        ("sparse-files", { sparseFiles() }),
+        ("dev-data", { developerData() }),
+        ("project-leftovers", { projectLeftovers() }),
+        ("stale-build", { staleBuildOutput() }),
+    ]
+
+    static func sweep() -> [CategoryGroup] { analyzers.map { $0.run() } }
 
     static func projectLeftovers() -> CategoryGroup {
         let t0 = Date()

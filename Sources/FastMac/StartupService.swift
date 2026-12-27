@@ -87,8 +87,6 @@ struct StartupItem: Identifiable, Hashable {
 
     var id: String { plistPath }
 
-    var hasProgram: Bool { programPath != nil }
-
     /// The plist points at a binary that is no longer on disk — a dead entry still
     /// probed (and briefly stalling launchd) at every boot.
     var isOrphanBinary: Bool { binaryMissing }
@@ -100,6 +98,10 @@ struct StartupItem: Identifiable, Hashable {
     var isOrphan: Bool { isOrphanBinary || isStub }
 
     var effectiveDisabled: Bool { launchctlDisabled ?? legacyDisabledKey }
+
+    /// Its program is gone and macOS still tries it at every start. One that is already off
+    /// costs nothing and needs no advice.
+    var isLeftOn: Bool { isOrphan && !effectiveDisabled }
 
     var fileName: String { (plistPath as NSString).lastPathComponent }
 }
@@ -277,8 +279,7 @@ final class StartupService: ObservableObject {
 
     // MARK: summary
 
-    var orphans: [StartupItem] { items.filter(\.isOrphan) }
-    var highImpact: [StartupItem] { items.filter { Impact.rate($0).level == .high } }
+    var leftOn: [StartupItem] { items.filter(\.isLeftOn) }
     var running: [StartupItem] { items.filter(\.isLoaded) }
 
     // MARK: - the heavy lifting, off the main actor
@@ -394,7 +395,7 @@ final class StartupService: ObservableObject {
     // table or its per-service disabled bit.
 
     nonisolated private static func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
-        let result = ProjectProbe.runBounded(executable: path, arguments: args,
+        let result = BoundedCommand.run(executable: path, arguments: args,
                                              timeout: 2, byteLimit: 1_048_576)
         if let error = result.error { return (-1, "Could not launch \(path): \(error)") }
         if result.timedOut { return (-1, "Command exceeded its two-second time limit.") }

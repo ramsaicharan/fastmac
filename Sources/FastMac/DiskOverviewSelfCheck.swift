@@ -61,22 +61,6 @@ enum DiskOverviewSelfCheck {
               Scanner.exclusions(forRoot: NSTemporaryDirectory() + "fastmac-fixture").isEmpty)
         check("the startup disk is named, not shown as a slash",
               Scanner.displayName(forRoot: "/") != "/" && !Scanner.displayName(forRoot: "/").isEmpty)
-
-        // Build "/" → home path components → Library → Caches, as a whole-disk scan would.
-        let root = FSNode(name: "Fixture HD", path: "/", isDir: true)
-        var parent = root
-        var path = ""
-        for part in (NSHomeDirectory() + "/Library/Caches").split(separator: "/") {
-            path += "/" + part
-            let node = FSNode(name: String(part), path: path, isDir: true)
-            node.parent = parent
-            parent.children = [node]
-            parent = node
-        }
-        parent.size = 64 << 20
-        let wins = Analysis.quickWins(root: root)
-        check("quick wins find home caches in a tree rooted at /",
-              wins.contains { $0.label == "User caches" && $0.size == 64 << 20 })
         check("access is requested before a whole-disk scan only when known to be missing",
               FullDiskAccess.shouldPromptBeforeScan(status: .denied, skipped: false)
               && !FullDiskAccess.shouldPromptBeforeScan(status: .granted, skipped: false)

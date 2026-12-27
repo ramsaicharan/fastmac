@@ -52,9 +52,8 @@ enum ProcessActionSelfCheck {
         var measuredIdle = main
         measuredIdle = sample(30, main.path, read: 0, write: 0, cpu: 0)
         check("a measured zero CPU rate remains available", PerfProbe.group([measuredIdle]).first?.cpuAvailable == true)
-        let advisories = PerfProbe.advisories(groups: groups, system: SystemSnapshot(coreCount: 10))
-        check("CPU advisory explains one-core percent", advisories.contains { $0.contains("100% = one core") }
-              && !advisories.contains { $0.contains("total CPU capacity") })
+        let notes = PerfProbe.advisories(groups: groups, system: SystemSnapshot(coreCount: 10))
+        check("notes do not repeat what the list shows", !notes.contains { $0.contains("%") })
         return lines
     }
 }

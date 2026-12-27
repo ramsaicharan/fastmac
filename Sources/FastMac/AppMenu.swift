@@ -49,7 +49,7 @@ enum AppMenu {
                                     keyEquivalent: ",")
         settings.target = MenuActions.shared
 
-        let scanMac = menu.addItem(withTitle: "Scan Entire Mac",
+        let scanMac = menu.addItem(withTitle: "Scan Whole Mac",
                                    action: #selector(MenuActions.scanMac),
                                    keyEquivalent: "R")
         scanMac.keyEquivalentModifierMask = [.command, .shift]
@@ -107,7 +107,7 @@ enum AppMenu {
         let menu = NSMenu(title: "View")
         // Number keys jump between sections, matching the sidebar order.
         for (i, kind) in MenuActions.quickJump.enumerated() {
-            let m = menu.addItem(withTitle: kind.title,
+            let m = menu.addItem(withTitle: kind.fullTitle,
                                  action: #selector(MenuActions.jumpToView(_:)),
                                  keyEquivalent: "\(i + 1)")
             m.target = MenuActions.shared
@@ -166,7 +166,7 @@ final class MenuActions: NSObject {
     var onOpenQuickActions: (() -> Void)?
 
     static let quickJump: [ViewKind] = [
-        .health, .aiStorage, .quick, .cleanup, .memory, .performance, .startup, .folders, .apps,
+        .health, .cleanup, .projects, .performance, .folders, .dupes, .apps, .startup, .maintenance,
     ]
 
     @MainActor @objc func scanHome() {
@@ -185,7 +185,6 @@ final class MenuActions: NSObject {
               let kind = ViewKind(rawValue: raw) else { return }
         openDashboard()
         store?.view = kind
-        store?.ensureStandaloneAnalysis(for: kind)
     }
 
     @MainActor @objc func openDashboard() { onOpenDashboard?() }

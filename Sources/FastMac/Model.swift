@@ -27,6 +27,7 @@ final class FSNode: Identifiable {
     let isDir: Bool
     var size: Int64 = 0         // bytes allocated on disk (st_blocks * 512)
     var logical: Int64 = 0      // st_size — sparse files inflate this
+    var shared: Int64 = 0       // part of `size` shared with a clone elsewhere (files >= 1 MiB)
     var files: Int = 0
     var dirs: Int = 0
     var mtime: TimeInterval = 0
@@ -87,31 +88,4 @@ struct ScanResult {
     var disk: DiskOverview?
 
     var isWholeDisk: Bool { root.path == "/" }
-}
-
-// MARK: - Age buckets
-
-enum AgeBucket: Int, CaseIterable, Identifiable {
-    case week, month, quarter, halfYear, year, twoYears, ancient
-    var id: Int { rawValue }
-
-    var label: String {
-        switch self {
-        case .week: "< 1 week";      case .month: "< 1 month"
-        case .quarter: "< 3 months"; case .halfYear: "< 6 months"
-        case .year: "< 1 year";      case .twoYears: "< 2 years"
-        case .ancient: "2+ years"
-        }
-    }
-    var limitDays: Double {
-        switch self {
-        case .week: 7;    case .month: 30;    case .quarter: 90
-        case .halfYear: 180; case .year: 365; case .twoYears: 730
-        case .ancient: .infinity
-        }
-    }
-    static func of(ageDays: Int) -> AgeBucket {
-        for b in allCases where Double(ageDays) < b.limitDays { return b }
-        return .ancient
-    }
 }

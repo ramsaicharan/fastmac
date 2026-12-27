@@ -43,20 +43,20 @@ enum AdvancedResourcesSelfCheck {
         let assertions = SleepAssertionProbe.parse(assertionFixture)
         check("sleep parser reads summary counts and process assertion kind", assertions.available && assertions.summary["PreventUserIdleSystemSleep"] == 1 && assertions.assertions.count == 2 && assertions.assertions.first?.pid == 123 && assertions.assertions.first?.duration == "00:03:22")
         check("sleep parser omits document-bearing descriptive names", !assertions.assertions.contains { $0.processName.contains("PRIVATE") || $0.kind.contains("PRIVATE") || $0.duration.contains("PRIVATE") })
-        check("ordinary activity is not mislabeled as a sleep blocker", SleepAssertionProbe.meaning("UserIsActive") == "User activity signal" && SleepAssertionProbe.meaning("PreventUserIdleSystemSleep") == "Prevents idle system sleep")
+        let kept = SleepAssertionProbe.parse(Data("""
+        Listed by owning process:
+           pid 660(Example): [0x0001] 19:07:04 NoIdleSleepAssertion named: "Electron"
+           pid 660(Example): [0x0002] 00:01:00 PreventUserIdleSystemSleep named: "again"
+           pid 700(Player): [0x0003] 00:40:58 PreventUserIdleDisplaySleep named: "x"
+           pid 701(backup): [0x0004] 72:00:00 PreventDiskIdle named: "x"
+           pid 360(powerd): [0x0005] 80:40:19 PreventUserIdleSystemSleep named: "Powerd - Prevent sleep while display is on"
+        """.utf8)).keepers
+        check("what keeps the Mac awake: the older name counts, each program once, macOS itself and disks do not",
+              kept.map(\.name) == ["Example", "Player"] && kept.map(\.effect) == ["Keeps the Mac awake", "Keeps the display on"])
+        check("what keeps the Mac awake: says for how long in words", kept.map(\.since) == ["19 hours", "41 minutes"])
         check("unrecognized sleep format stays unavailable", !SleepAssertionProbe.parse(Data("format changed".utf8)).available)
         check("recognized empty sleep snapshot remains available", SleepAssertionProbe.parse(Data("Assertion status system-wide:\n PreventUserIdleSystemSleep 0\nListed by owning process:\n".utf8)).available)
 
-        let renderer = BrowserResourceProbe.classify(path: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)")
-        check("browser renderer is a generic executable role", renderer?.browser == "Google Chrome" && renderer?.role == "Renderer helper")
-        let gpu = BrowserResourceProbe.classify(path: "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Helper (GPU).app/Contents/MacOS/Brave Browser Helper (GPU)")
-        check("browser graphics helper category is exposed", gpu?.browser == "Brave" && gpu?.role == "Graphics helper")
-        let firefox = BrowserResourceProbe.classify(path: "/Applications/Firefox.app/Contents/MacOS/plugin-container")
-        check("unexposed browser helper role remains unknown", firefox?.role == "Helper · role unavailable")
-        let webkit = BrowserResourceProbe.classify(path: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent")
-        check("shared WebKit path is not assigned to Safari", webkit?.browser == "WebKit · owner unavailable")
-        check("other Electron apps are not mislabeled as browsers", BrowserResourceProbe.classify(path: "/Applications/Editor.app/Contents/Frameworks/Editor Helper (Renderer).app/Contents/MacOS/Editor Helper (Renderer)") == nil)
-        check("relative process paths have no browser attribution", BrowserResourceProbe.classify(path: "Google Chrome.app/Contents/MacOS/Google Chrome") == nil)
         // All checks are fixtures. No Docker daemon, power assertion, browser PID,
         // document, Bluetooth device, container environment or project is queried.
         return lines

@@ -23,7 +23,7 @@ enum AppProcessOwnership {
             for _ in 0..<32 {
                 guard let parent = byPID[child.parentPID], visited.insert(parent.identity.pid).inserted,
                       parent.identity.uid == node.identity.uid,
-                      AgentSessionTracker.started(parent.identity) <= AgentSessionTracker.started(child.identity) else { break }
+                      parent.identity.started <= child.identity.started else { break }
                 let owner = MemoryProbe.appOwner(path: parent.identity.path)
                 if owner.name == "Claude", parent.identity.path == owner.bundle + "/Contents/MacOS/Claude" {
                     result[node.identity.pid] = owner

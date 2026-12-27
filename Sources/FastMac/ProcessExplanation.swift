@@ -37,13 +37,31 @@ struct ProcessExplanation {
                          ownership: "Associated by executable location: \(path)",
                          consequence: "Prefer quitting the owning app normally. Stopping a helper may interrupt work or cause the app to relaunch it. Unsaved work can be lost.")
         }
-        if let runtime = ProjectProbe.runtimeName(base) {
+        if let runtime = runtimeName(base) {
             return .init(role: "\(runtime) runtime. It may be serving a project, running a build or doing other work; its executable alone does not establish which.", ownership: path.isEmpty ? "Executable path unavailable" : "Executable: \(path)",
                          consequence: "Review the project and ports before stopping it. SIGTERM may end a build or server without saving state.")
         }
         return .init(role: "FastMac does not have a verified explanation for this process.",
                      ownership: path.isEmpty ? "Executable path unavailable" : "Executable: \(path)",
                      consequence: "An unfamiliar name is not evidence of a problem. Review its owner and purpose before quitting it.")
+    }
+
+    static func runtimeName(_ name: String) -> String? {
+        let value = name.lowercased()
+        switch value {
+        case "node", "nodejs": return "Node.js"
+        case "bun": return "Bun"
+        case "deno": return "Deno"
+        case "java": return "Java"
+        case "go": return "Go"
+        case "dotnet": return ".NET"
+        case "swift": return "Swift"
+        default:
+            for (prefix, title) in [("python", "Python"), ("ruby", "Ruby"), ("php", "PHP")] {
+                if value == prefix || (value.hasPrefix(prefix) && value.dropFirst(prefix.count).allSatisfy { $0.isNumber || $0 == "." }) { return title }
+            }
+            return nil
+        }
     }
 }
 

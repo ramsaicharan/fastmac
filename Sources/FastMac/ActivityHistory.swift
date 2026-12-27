@@ -58,6 +58,8 @@ final class ActivityRepository: @unchecked Sendable {
     let directory: URL
     private let queue = DispatchQueue(label: "FastMac.activity-history", qos: .utility)
     private var lastMinuteSession: String?
+    /// Pruning decodes the whole oldest day, so it runs hourly rather than per sample.
+    private var lastPrune: (at: Date, days: Int)?
 
     init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/FastMac/Activity", isDirectory: true)) {
@@ -126,10 +128,18 @@ final class ActivityRepository: @unchecked Sendable {
                     try handle.write(contentsOf: data)
                     self.lastMinuteSession = minuteSession
                 }
-                try self.prune(now: snapshot.sampledAt, retentionDays: retentionDays)
+                if self.pruneIsDue(now: snapshot.sampledAt, days: retentionDays) {
+                    try self.prune(now: snapshot.sampledAt, retentionDays: retentionDays)
+                    self.lastPrune = (snapshot.sampledAt, retentionDays)
+                }
                 completion(nil)
             } catch { completion("History could not be saved: " + error.localizedDescription) }
         }
+    }
+
+    private func pruneIsDue(now: Date, days: Int) -> Bool {
+        guard let last = lastPrune, last.days == days else { return true }
+        return abs(now.timeIntervalSince(last.at)) >= 3600
     }
 
     private func prune(now: Date, retentionDays: Int) throws {

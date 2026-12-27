@@ -1,266 +1,175 @@
 import SwiftUI
-import AppKit
 
-// MARK: - System Maintenance
-//
-// Self-contained: no AppStore in the environment. Owns its own loading state and talks
-// directly to MaintenanceService. See HANDOFF.md for the ViewKind case + sidebar entry
-// another agent should add to host this inside the main window.
-
+/// Snapshots macOS keeps, and small repairs. Each says what it does before it runs.
 struct MaintenanceView: View {
     var automaticallyLoads = true
-
-    private static let copyText1 = "\"Purgeable\" is the gap between free space today and what macOS "
-                    + "could reclaim under storage pressure — the local Time Machine "
-                    + "snapshots below, evictable iCloud files, and some system caches. "
-                    + "It is not a folder you can open and empty, and FastMac cannot "
-                    + "reclaim it directly for you; macOS releases it on its own when "
-                    + "the disk actually gets tight. Thinning snapshots below is the one "
-                    + "part of it you can act on directly."
-    private static let copyText2 = "These are the *local cache* of your Time Machine backups — APFS "
-                + "snapshots macOS keeps on this Mac's own disk so you can browse recent "
-                + "history even when the backup disk isn't connected. They are invisible "
-                + "in Finder, routinely add up to tens or hundreds of gigabytes, and show "
-                + "up in \"purgeable\" space above. Thinning one here does not touch your "
-                + "actual backup on the backup disk — only this local convenience copy."
-    private static let copyText3 = "Each item below is opt-in and explained before you run it. Anything "
-                + "that needs admin rights is shown as a command to run yourself in "
-                + "Terminal — FastMac never asks for your password."
     @State private var space: VolumeSpace?
-    @State private var snapshots: [LocalSnapshot] = []
-    @State private var loadingSnapshots = true
+    @State private var snapshots: [LocalSnapshot]?
     @State private var actions: [MaintAction] = []
-    /// Computed once per load — several verdicts shell out (Spotlight status, cache
-    /// sizing), so the view body must never call `action.verdict()` itself; a SwiftUI
-    /// body can be re-evaluated many times per second and none of that belongs on it.
+    /// Worked out once per load: several verdicts start a program, which has no place in a
+    /// view that is redrawn many times a second.
     @State private var verdicts: [String: MaintVerdict] = [:]
-    @State private var loadingActions = true
-    @State private var confirmSnapshot: LocalSnapshot?
-    @State private var busyActionID: String?
-    @State private var resultMessage: String?
-    @State private var copiedCommandID: String?
+    @State private var spotlightOn: Bool?
+    @State private var deleting: LocalSnapshot?
+    @State private var confirming: Privileged.Command?
+    @State private var running: String?
+    @State private var result: (title: String, text: String)?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                purgeableSection
-                Divider()
-                snapshotsSection
-                Divider()
-                actionsSection
+            PageContent {
+                snapshotsPanel
+                repairs
+                administrator
             }
-            .padding(18)
         }
         .task { if automaticallyLoads { load() } }
-        .alert("Thin this local snapshot?", isPresented: Binding(
-            get: { confirmSnapshot != nil }, set: { if !$0 { confirmSnapshot = nil } })) {
-            Button("Cancel", role: .cancel) { confirmSnapshot = nil }
-            Button("Thin Snapshot", role: .destructive) { performDelete() }
+        .alert("Delete this snapshot?", isPresented: shown($deleting)) {
+            Button("Cancel", role: .cancel) { deleting = nil }
+            Button("Delete snapshot", role: .destructive) { if let one = deleting { delete(one) }; deleting = nil }
         } message: {
-            Text("This deletes the local cache of a Time Machine backup, not the backup "
-                + "itself — your actual backup disk is untouched. Deleted with:\n\n"
-                + "tmutil deletelocalsnapshots \(confirmSnapshot?.dateToken ?? "")")
+            Text("The backups on your backup disk are not touched. What only this snapshot still holds can’t be brought back.")
         }
-        .alert("Maintenance", isPresented: Binding(
-            get: { resultMessage != nil }, set: { if !$0 { resultMessage = nil } })) {
-            Button("OK") { resultMessage = nil }
-        } message: { Text(resultMessage ?? "") }
+        .alert("Run “\(confirming?.title ?? "")”?", isPresented: shown($confirming)) {
+            Button("Cancel", role: .cancel) { confirming = nil }
+            Button("Continue…") { if let command = confirming { run(command) }; confirming = nil }
+        } message: {
+            if let command = confirming {
+                Text("\(command.note.what)\n\nTo undo: \(command.note.undo)\n\nmacOS asks for your password in its own window. FastMac never sees it.\n\n\(command.shell)")
+            }
+        }
+        .alert(result?.title ?? "", isPresented: shown($result)) { Button("OK") { result = nil } } message: { Text(result?.text ?? "") }
     }
 
-    private func load() {
-        space = PurgeableSpace.info(volume: "/")
-        loadingSnapshots = true
-        loadingActions = true
-        Task.detached(priority: .utility) {
-            let list = TimeMachineSnapshots.listAll()
-            await MainActor.run {
-                snapshots = list
-                loadingSnapshots = false
+    private func shown<Value>(_ value: Binding<Value?>) -> Binding<Bool> {
+        Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
+    }
+
+    // MARK: Snapshots
+
+    private var snapshotsPanel: some View {
+        Panel(title: "Time Machine snapshots", detail: "Copies of recent files that macOS keeps on this disk between backups. It deletes them by itself when space runs low.") {
+            if let space, space.purgeableBytes >= 1 << 30 { Text("\(fmt(space.purgeableBytes)) can be freed by macOS").font(.dsCaptionEmphasis).foregroundStyle(.secondary) }
+        } content: {
+            if let snapshots {
+                if snapshots.isEmpty { Text("None right now.").font(.dsBody).foregroundStyle(.secondary) }
+                ForEach(snapshots) { one in
+                    HStack {
+                        Text(one.displayDate).font(.dsBody).monospacedDigit()
+                        if one.volume != "/" { Text(one.volume).font(.dsCaption).foregroundStyle(.secondary) }
+                        Spacer()
+                        Button("Delete…") { deleting = one }.buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).disabled(running != nil)
+                    }
+                }
+            } else {
+                Text("Reading…").font(.dsBody).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    // MARK: Repairs
+
+    private var repairs: some View {
+        Panel(title: "Small repairs", detail: "Each fixes one thing that sometimes goes wrong. None deletes your files.") {
+            VStack(spacing: 0) {
+                if actions.isEmpty { Text("Reading…").font(.dsBody).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
+                ForEach(actions) { action in
+                    line(action.title, action.explanation, note: verdicts[action.id]?.headline ?? "", id: action.id,
+                         enabled: verdicts[action.id]?.worthDoing == true) { run(action) }
+                    if action.id != actions.last?.id { Divider() }
+                }
+            }
+        }
+    }
+
+    private var administrator: some View {
+        Panel(title: "With your Mac password", detail: "These change macOS itself, so macOS asks for your password first.") {
+            VStack(spacing: 0) {
+                ForEach(commands, id: \.id) { command in
+                    line(command.title, command.explanation, note: "", id: command.id, enabled: true) { confirming = command }
+                    if command.id != commands.last?.id { Divider() }
+                }
+            }
+        }
+    }
+
+    /// Leaves out the Spotlight commands that would change nothing.
+    private var commands: [Privileged.Command] {
+        guard let spotlightOn else { return Privileged.all }
+        let pointless = spotlightOn ? ["spotlight-on"] : ["spotlight-off", "spotlight-rebuild"]
+        return Privileged.all.filter { !pointless.contains($0.id) }
+    }
+
+    private func line(_ title: String, _ detail: String, note: String, id: String, enabled: Bool, act: @escaping () -> Void) -> some View {
+        HStack(alignment: .center, spacing: DS.Space.md) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.dsBodyEmphasis)
+                Text(detail).font(.dsCaption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            if !note.isEmpty { Text(note).font(.dsCaption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).frame(maxWidth: 190, alignment: .trailing) }
+            Button(running == id ? "Running…" : "Run…", action: act)
+                .buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).disabled(running != nil || !enabled)
+        }
+        .padding(.vertical, DS.Space.xs)
+    }
+
+    // MARK: Doing it
+
+    private func load() {
+        Task.detached(priority: .utility) {
+            let space = PurgeableSpace.info(volume: "/"), list = TimeMachineSnapshots.listAll()
+            await MainActor.run { self.space = space; snapshots = list }
         }
         loadActions()
     }
 
-    /// Off the main thread: `MaintenanceService.actions()` and every verdict closure
-    /// may shell out (mdutil, getconf) or stat the filesystem.
     private func loadActions() {
         Task.detached(priority: .utility) {
             let list = MaintenanceService.actions()
-            let v = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0.verdict()) })
-            await MainActor.run {
-                actions = list
-                verdicts = v
-                loadingActions = false
-            }
+            let found = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0.verdict()) })
+            let indexing = MaintenanceService.spotlightIsOn(MaintenanceService.spotlightStatus())
+            await MainActor.run { actions = list; verdicts = found; spotlightOn = indexing }
         }
     }
 
-    // MARK: Purgeable space
-
-    @ViewBuilder private var purgeableSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Purgeable Space").font(.title3.weight(.semibold))
-            if let space {
-                HStack(spacing: 22) {
-                    stat("Volume total", fmt(space.totalBytes))
-                    stat("Free now", fmt(space.availableBytes))
-                    stat("Purgeable", fmt(space.purgeableBytes), tint: .orange)
-                }
-                Text(Self.copyText1)
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text("Could not read volume space for /.").foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func stat(_ label: String, _ value: String, tint: Color = .primary) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(value).font(.title2.weight(.semibold).monospacedDigit()).foregroundStyle(tint)
-            Text(label).font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    // MARK: Local Time Machine snapshots
-
-    @ViewBuilder private var snapshotsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Time Machine Local Snapshots").font(.title3.weight(.semibold))
-                Spacer()
-                Button("Refresh") { load() }.controlSize(.small)
-            }
-            Text(Self.copyText2)
-                .font(.caption).foregroundStyle(.secondary)
-
-            if loadingSnapshots {
-                ProgressView().padding(.vertical, 10)
-            } else if snapshots.isEmpty {
-                Text("No local snapshots right now — nothing to thin. (Checked "
-                    + TimeMachineSnapshots.candidateVolumes().joined(separator: " and ") + ".)")
-                    .font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
-            } else {
-                Table(snapshots) {
-                    TableColumn("Date") { s in Text(s.displayDate) }
-                    TableColumn("Volume") { s in Text(s.volume).font(.caption.monospaced()) }
-                    TableColumn("") { s in
-                        Button("Thin…") { confirmSnapshot = s }
-                            .buttonStyle(.bordered).controlSize(.small)
-                    }.width(70)
-                }
-                .frame(minHeight: min(CGFloat(snapshots.count) * 28 + 30, 260))
-            }
-        }
-    }
-
-    private func performDelete() {
-        guard let s = confirmSnapshot else { return }
-        confirmSnapshot = nil
+    private func delete(_ one: LocalSnapshot) {
+        running = one.id
         Task.detached(priority: .userInitiated) {
-            let r = TimeMachineSnapshots.delete(s)
+            let done = TimeMachineSnapshots.delete(one)
             await MainActor.run {
-                if r.status == 0 {
-                    snapshots.removeAll { $0.id == s.id }
-                    resultMessage = "Snapshot from \(s.displayDate) thinned."
-                } else {
-                    resultMessage = "Could not thin that snapshot: "
-                        + (r.stderr.isEmpty ? "exit code \(r.status)" : r.stderr)
-                }
+                running = nil
+                if done.status == 0 { snapshots?.removeAll { $0.id == one.id } }
+                else { result = ("The snapshot was not deleted", done.stderr.isEmpty ? "macOS gave no reason." : done.stderr) }
             }
         }
     }
 
-    // MARK: Safe maintenance actions
-
-    private var actionsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Safe Maintenance Actions").font(.title3.weight(.semibold))
-            Text(Self.copyText3)
-                .font(.caption).foregroundStyle(.secondary)
-
-            if loadingActions {
-                ProgressView().padding(.vertical, 10)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(actions) { action in
-                        actionRow(action, verdicts[action.id]
-                            ?? MaintVerdict(headline: "—", worthDoing: false))
-                        if action.id != actions.last?.id { Divider() }
-                    }
-                }
-                .background(Color.primary.opacity(0.03))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-        }
-    }
-
-    private func actionRow(_ action: MaintAction, _ verdict: MaintVerdict) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(action.title).font(.body.weight(.medium))
-                    Text(action.explanation).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 12)
-                VStack(alignment: .trailing, spacing: 6) {
-                    Text(verdict.headline).font(.caption.weight(.semibold))
-                        .foregroundStyle(verdict.worthDoing ? .green : .secondary)
-                    if let perform = action.perform {
-                        Button(busyActionID == action.id ? "Running…" : "Run") {
-                            run(action, perform)
-                        }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(busyActionID != nil || !verdict.worthDoing)
-                    }
-                }
-            }
-            if let cmd = action.adminCommand {
-                HStack {
-                    Text(cmd).font(.caption.monospaced())
-                        .padding(6).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.06))
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                        .textSelection(.enabled)
-                    Button(copiedCommandID == action.id ? "Copied" : "Copy") {
-                        copyToPasteboard(cmd, id: action.id)
-                    }.controlSize(.small)
-                }
-                Text("Needs admin rights — FastMac deliberately does not run this. "
-                    + "Paste it into Terminal yourself.")
-                    .font(.caption2).foregroundStyle(.tertiary)
-            }
-        }
-        .padding(12)
-    }
-
-    private func copyToPasteboard(_ text: String, id: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        copiedCommandID = id
-        Task {
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            if copiedCommandID == id { copiedCommandID = nil }
-        }
-    }
-
-    private func run(_ action: MaintAction, _ perform: @escaping () -> Shell.Result) {
-        guard busyActionID == nil else { return }
-        busyActionID = action.id
+    private func run(_ action: MaintAction) {
+        running = action.id
         Task.detached(priority: .userInitiated) {
-            let r = perform()
+            let done = action.perform()
             await MainActor.run {
-                busyActionID = nil
-                resultMessage = r.status == 0
-                    ? "\(action.title): done."
-                    : "\(action.title) reported a problem: "
-                        + (r.stderr.isEmpty ? "exit code \(r.status)" : r.stderr)
+                running = nil
+                result = done.status == 0 ? (action.title, "Done.") : ("“\(action.title)” did not finish", done.stderr.isEmpty ? "macOS gave no reason." : done.stderr)
+                loadActions()                       // what was just done changes what is still worth doing
             }
-            // Re-measure off the main thread — a completed action (e.g. clearing the
-            // QuickLook cache) changes what the *next* verdict should say.
-            let list = MaintenanceService.actions()
-            let v = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0.verdict()) })
-            await MainActor.run { actions = list; verdicts = v }
+        }
+    }
+
+    private func run(_ command: Privileged.Command) {
+        running = command.id
+        Task.detached(priority: .userInitiated) {
+            let outcome = Privileged.run(command)
+            await MainActor.run {
+                running = nil
+                loadActions()
+                switch outcome {
+                case .succeeded(let output): result = (command.title, output.isEmpty ? "Done." : output)
+                case .cancelled: result = ("Nothing was run", "You closed the password window.")
+                case .failed(let message): result = ("“\(command.title)” did not run", message.isEmpty ? "macOS gave no reason." : message)
+                }
+            }
         }
     }
 }

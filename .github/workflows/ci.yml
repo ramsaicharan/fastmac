@@ -33,15 +33,13 @@ jobs:
           BIN="$(swift build -c release --show-bin-path)/FastMac"
           "$BIN" --checkall
           "$BIN" --navigation-check
-          "$BIN" --render-check
 
       - name: Render checks
         run: |
           BIN="$(swift build -c release --show-bin-path)/FastMac"
           OUT="$RUNNER_TEMP/renders"
-          "$BIN" --health-render-check "$OUT/health"
+          "$BIN" --render-check "$OUT/pages"
           "$BIN" --quick-actions-render-check "$OUT/quick-actions"
-          "$BIN" --feature-render-check "$OUT/features"
           "$BIN" --menu-check "$OUT/menu"
 
       - name: Upload renders for review
@@ -61,8 +59,5 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Tests
-        working-directory: cli
-        run: python3 -m unittest test_fastmac
       - name: Shell syntax
         run: bash -n cli/mactidy

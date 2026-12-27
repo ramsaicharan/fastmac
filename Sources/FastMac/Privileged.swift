@@ -54,23 +54,23 @@ enum Privileged {
         id: "flush-dns",
         title: "Flush DNS cache",
         shell: "/usr/bin/dscacheutil -flushcache; /usr/bin/killall -HUP mDNSResponder",
-        explanation: "Clears cached hostname lookups. Useful when a site resolves to a stale address.",
+        explanation: "When a website that works elsewhere will not open here.",
         note: RiskNote(.safe,
-            what: "Empties the DNS cache and restarts the resolver. Network connections continue working.",
-            undo: "Nothing to undo — the cache refills as you browse."))
+            what: "macOS forgets the website addresses it looked up. Connections keep working.",
+            undo: "Nothing to undo. It looks them up again as you browse."))
 
     static let rebuildSpotlight = Command(
         id: "spotlight-rebuild",
         title: "Rebuild Spotlight index",
         shell: "/usr/bin/mdutil -E /",
-        explanation: "Discards and rebuilds the search index for the boot volume.",
+        explanation: "When search misses files you know exist. It takes hours of CPU and disk.",
         note: .spotlightRebuild)
 
     static let disableSpotlight = Command(
         id: "spotlight-off",
         title: "Turn Spotlight indexing off",
         shell: "/usr/bin/mdutil -i off /",
-        explanation: "Stops indexing entirely. Search stops finding new files; `mds` stops using CPU.",
+        explanation: "Frees the CPU that indexing uses. Search stops finding new files.",
         note: RiskNote(.risky,
             what: "Spotlight stops indexing. Search will not find newly created or changed files.",
             undo: "Turn it back on here; a full reindex follows and takes hours."))
@@ -79,7 +79,7 @@ enum Privileged {
         id: "spotlight-on",
         title: "Turn Spotlight indexing on",
         shell: "/usr/bin/mdutil -i on /",
-        explanation: "Re-enables indexing. A full reindex follows.",
+        explanation: "Search finds new files again once a full index is built, which takes hours.",
         note: RiskNote(.caution,
             what: "Indexing resumes and reindexes the volume — heavy CPU and disk for a while.",
             undo: "Turn it off again here."))
@@ -88,10 +88,10 @@ enum Privileged {
         id: "font-cache",
         title: "Clear system font caches",
         shell: "/usr/bin/atsutil databases -remove",
-        explanation: "Rebuilds the font databases. Fixes garbled or missing fonts.",
+        explanation: "When Reset fonts did not help. Restart your Mac afterwards.",
         note: RiskNote(.caution,
             what: "Removes system font caches. Apps may take a moment to redraw text afterwards.",
-            undo: "Nothing to undo — macOS rebuilds the caches on demand. A restart helps."))
+            undo: "Nothing to undo. macOS builds them again as needed."))
 
     // MARK: - Parameterised, but only within a hard-validated shape
     //

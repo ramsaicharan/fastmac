@@ -1,11 +1,7 @@
 import Foundation
 
-/// Self-checks for the Maintenance + Settings feature. Deliberately does not run any
-/// destructive tmutil / atsutil / lsregister / qlmanage call — see HANDOFF.md for
-/// exactly what was and wasn't exercised live. What it does check runs against the real
-/// machine wherever that's read-only and safe (purgeable space, snapshot listing,
-/// Spotlight status, Full Disk Access detection, tool existence), and against synthetic
-/// input for anything that would otherwise touch real system state.
+/// Self-checks for Maintenance and Settings. Never runs a repair or deletes a snapshot: it
+/// reads this Mac where reading is harmless and uses made-up input for the rest.
 enum MaintSelfCheck {
     static func run() -> [String] {
         var lines: [String] = []
@@ -76,38 +72,18 @@ enum MaintSelfCheck {
         check("qlmanage is present", MaintenanceService.toolExists(MaintenanceService.qlmanagePath))
         check("atsutil is present", MaintenanceService.toolExists(MaintenanceService.atsutilPath))
         check("lsregister is present", MaintenanceService.toolExists(MaintenanceService.lsregisterPath))
-        let periodicHere = MaintenanceService.periodicAvailable
-        check("periodic availability detected without crashing", true,
-              periodicHere ? "present" : "absent on this macOS version — actions() should say so, not offer a dead button")
-
-        // MARK: actions() assembles without touching any admin-only or destructive path
+        // MARK: the repairs on offer: described, measured, never run here
 
         let actions = MaintenanceService.actions()
-        check("actions() returns a non-empty list", !actions.isEmpty, "\(actions.count) actions")
-        check("no action both auto-runs and carries an admin command — the two are mutually exclusive",
-              actions.allSatisfy { !($0.perform != nil && $0.adminCommand != nil) })
-        let withAdminCommand = actions.filter { $0.adminCommand != nil }
-        check("every action with an admin command has no runner (never auto-executed)",
-              withAdminCommand.allSatisfy { $0.perform == nil })
-        let selfRunnable = actions.filter { $0.perform != nil }
-        check("every self-runnable action carries no admin command",
-              selfRunnable.allSatisfy { $0.adminCommand == nil })
-        if !periodicHere {
-            check("periodic actions are represented as a single 'unavailable' row, not three dead buttons",
-                  actions.contains { $0.id == "periodic-unavailable" }
-                    && !actions.contains { $0.id.hasPrefix("periodic-") && $0.id != "periodic-unavailable" })
-        }
-
-        // MARK: admin command strings — built, never run
-
-        check("DNS flush command is well-formed and mentions sudo twice",
-              MaintenanceService.flushDNSCacheCommand.components(separatedBy: "sudo").count - 1 == 2,
-              MaintenanceService.flushDNSCacheCommand)
-        check("Spotlight rebuild command targets the requested volume",
-              MaintenanceService.rebuildSpotlightIndexCommand(volume: "/Volumes/Data")
-                  .contains("/Volumes/Data"))
-        check("periodic command names the requested cadence",
-              MaintenanceService.periodicCommand("weekly").contains("weekly"))
+        check("three small repairs are offered, each explained", actions.count == 3 && Set(actions.map(\.id)).count == 3
+              && actions.allSatisfy { !$0.title.isEmpty && $0.explanation.count > 20 })
+        check("a repair with nothing to gain says so", actions.first { $0.id == "quicklook-cache" }
+              .map { let now = $0.verdict(); return now.worthDoing == (now.headline != "Nothing stored") } == true)
+        check("indexing that is on is recognized", MaintenanceService.spotlightIsOn("Indexing enabled.") == true)
+        check("indexing that is off is recognized", ["Indexing disabled.", "Indexing and searching disabled.", "Spotlight server is disabled."]
+              .allSatisfy { MaintenanceService.spotlightIsOn($0) == false })
+        check("no answer about indexing is not a guess", MaintenanceService.spotlightIsOn("Spotlight status unavailable: disabled by policy") == nil
+              && MaintenanceService.spotlightIsOn("") == nil)
 
         // MARK: QuickLook cache measurement — real, read-only
 
@@ -130,9 +106,6 @@ enum MaintSelfCheck {
         // to construct AppDelegate.
         lines.append(contentsOf: MainActor.assumeIsolated { settingsChecks() })
 
-        print(lines.joined(separator: "\n"))
-        let failures = lines.filter { $0.hasPrefix("FAIL") }.count
-        print(failures == 0 ? "\nMAINTENANCE+SETTINGS ALL PASS\n" : "\n\(failures) FAILED\n")
         return lines
     }
 
@@ -144,49 +117,27 @@ enum MaintSelfCheck {
                 + (detail.isEmpty ? "" : ": \(detail)"))
         }
 
-        let suiteName = "com.fastmac.maintselfcheck.\(UUID().uuidString)"
-        guard let testDefaults = UserDefaults(suiteName: suiteName) else {
+        // A path instead of a name keeps the file out of ~/Library/Preferences, where macOS
+        // puts back an empty one after a suite is removed.
+        let folder = NSTemporaryDirectory() + "fastmac-settings-\(UUID().uuidString)"
+        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        guard let testDefaults = UserDefaults(suiteName: folder + "/settings") else {
             check("Settings round trip via throwaway UserDefaults suite", false, "could not create suite")
             return lines
         }
-        defer { testDefaults.removePersistentDomain(forName: suiteName) }
 
         let s1 = Settings(defaults: testDefaults)
-        check("Settings defaults: trash mode by default", s1.removalMode == .trash)
-        check("Settings defaults: confirm-before-staging on by default", s1.confirmBeforeStaging)
         check("menu bar launch and lightweight monitoring are enabled by default",
               s1.startInMenuBar && s1.healthMonitoringEnabled && s1.menuBarSummaryEnabled)
-        check("Settings defaults: big-file threshold matches Scanner's current hardcode",
-              s1.bigFileThresholdMB == 50)
-        check("Settings defaults: untouched size threshold matches ListViews' current hardcode",
-              s1.untouchedSizeThresholdMB == 100)
-        check("Settings defaults: untouched age threshold matches ListViews' current hardcode",
-              s1.untouchedAgeDays == 365)
 
-        s1.addExclusion("~/Documents")
-        s1.bigFileThresholdMB = 75
-        s1.removalMode = .permanent
-        s1.unitStyle = .binary
         s1.startInMenuBar = false
         s1.healthMonitoringEnabled = false
         s1.menuBarSummaryEnabled = false
 
         let s2 = Settings(defaults: testDefaults)
-        check("exclusion persisted across a fresh Settings instance",
-              s2.exclusions.contains(NSHomeDirectory() + "/Documents"))
-        check("threshold change persisted", s2.bigFileThresholdMB == 75)
-        check("removal mode persisted", s2.removalMode == .permanent)
-        check("unit style persisted", s2.unitStyle == .binary)
         check("runtime preferences persist across settings instances",
               !s2.startInMenuBar && !s2.healthMonitoringEnabled && !s2.menuBarSummaryEnabled)
-
-        check("isExcluded matches a path under an exclusion",
-              s2.isExcluded(NSHomeDirectory() + "/Documents/Sub/file.txt"))
-        check("isExcluded does not match a sibling path",
-              !s2.isExcluded(NSHomeDirectory() + "/DocumentsToo/file.txt"))
-
-        s2.removeExclusion(NSHomeDirectory() + "/Documents")
-        check("removeExclusion clears it", s2.exclusions.isEmpty)
 
         return lines
     }

@@ -10,6 +10,6 @@
 
 ## House rules
 
-- [ ] Any removal goes through `AppStore.stage` / `Safety.canDelete` and moves to the Trash
+- [ ] Any removal goes through `Cleaner` or `AppStore.askToDelete`, and a new `Cleaner` rule has checks for when it must refuse
 - [ ] No new network requests, telemetry or third-party dependencies
 - [ ] Copy says only what the measurements support
