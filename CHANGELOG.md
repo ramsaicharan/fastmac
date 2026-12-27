@@ -2,67 +2,77 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased — stale browser profiles from the popup
+## 3.0.0 — one-click Clean
 
-- **Stale browser test profiles can be cleared from the menu bar popup whenever there are
-  any.** The card used to appear only past 1 GB or 20 profiles; now any idle profile over
-  1 MB brings it up, alongside (not instead of) the two attention cards.
-- **Deleted, not moved to the Trash.** These are throwaway profiles that test tools make
-  again on their next run, and in the Trash they kept holding the space the button was
-  meant to free. Each is still re-checked at the moment of deletion: only folders this user
-  owns, directly inside a temp folder, recognisably a Chromium profile, with no live browser
-  lock and untouched for 30 minutes. The confirmation says it cannot be undone.
-- **Finds more of them.** Besides the user temp folder it now looks in `/private/tmp`
-  (scripts using `mktemp -d` templates, such as `aaa-view-check.*`), and at Chrome's own
-  hidden `.org.chromium.Chromium.*` and `.com.google.Chrome.*` folders. Other hidden folders
-  are still ignored.
+FastMac now shows what your coding agents, their servers and your projects hold, and clears what they
+leave behind. It works just as well on a Mac without them.
 
-## Unreleased — clone-aware sizes
+**Before you update:** Clean deletes for good, not to the Trash. For things you pick yourself you
+can still choose **Move to Trash**.
 
-- **Space shared between clones is no longer counted as space a cleanup would free.** APFS
-  clones (`cp -c`, Chrome's `code_sign_clone` copies under `/private/var/folders`, copied app
-  bundles) share every block with the original, yet `st_blocks` and `du` count each copy in
-  full: eight 1.43 GB Chrome clones looked like 11 GB and deleting them frees almost nothing.
-  FastMac now asks APFS how many bytes a file owns alone (`ATTR_CMNEXT_PRIVATESIZE`) and:
-  - **Cleanup sizes** (`Analysis.sizeOf`: storage watch findings, Quick Wins, Categories,
-    orphaned app data, leftovers) report what deleting the folder frees, leaving out blocks
-    shared with a file outside it. Installers in Downloads and VM & Disk Images use it too.
-  - **The scan keeps allocated sizes**, so folder totals still add up to the bytes in use. The
-    Inspector gains a **Shared with clones** line saying how much of a folder's size is shared,
-    and `--bench` prints the same total.
-  - **Installed app sizes, staging and undo checks, the duplicate finder and AI Storage still
-    use allocated size**, because they describe the item itself or are compared byte for byte.
-  - It is a lower bound: a folder that holds every copy of a clone set under-reports what
-    deleting it frees, since each copy sees the others as sharing its blocks. Only files of
-    4 MiB and up are asked (about 1% of files; a whole-home scan of 900,000 files stayed at
-    about 6.5 s), so small clones keep their allocated size. Volumes that are not APFS fall
-    back to allocated size.
+### New
 
-## Unreleased — project leftovers and heavy swap
+- **One-click Clean.** One list, one button, one confirmation, and the work goes on in the background
+  while you do something else. It lists only what a rule recognises:
+  - Vitest cache for files that no longer exist, mostly from removed worktrees;
+  - pictures in a project's build cache that were drawn again since;
+  - browser profiles left by test runs. One that nothing ties to a test is never ticked;
+  - 19 caches that tools fill again, ticked once nothing in them has changed for 14 days;
+  - the Trash, never ticked for you.
 
-- **Project leftovers.** Storage watch's daily pass now also looks inside code projects for
-  what tools leave behind run after run, and Categories lists it as **Project Leftovers**:
-  - **Old test and audit runs** in `audit/`, `output/`, `outputs/`, `reports/`, `captures/`
-    and `evidence/`, beyond the newest three per folder. A run the project's `.gitignore`
-    covers is offered as safe; one git may track needs review.
-  - **Frame captures behind finished videos**: `capture/` folders whose film already has a
-    rendered file in `renders/`. The render itself is never a candidate.
-  - **Agent working copies** that T3 Code, Codex and Claude Code keep per task, offered for
-    review only, since a copy can hold work that was never pushed. Claude Code's live inside
-    the project, in `.claude/worktrees/`; on one machine 64 of them held 10 GB.
+  Every item is looked at again right before it goes. What is in use stays, with the reason.
+- **Memory by project.** What each project really holds, including what macOS compressed or moved to
+  disk, with its coding agents and servers added up.
+- **Idle servers.** Development servers nobody is connected to, and a button that asks the ones you
+  choose to quit. One is ticked for you only after an hour in which it and all it started did nothing.
+- **`fastmac status`, `clean` and `servers`** for a terminal or a coding agent, with `--json`. It is the
+  app itself, so it follows the same rules. Nothing is deleted or stopped without `--yes`, or `--stop` and
+  a port. `fastmac login on` opens the app at login.
+- **Delete dead files every day without asking,** if you turn it on in Settings. Never caches.
 
-  The popup shows a card from 1 GB and asks for attention from 5 GB; both open Categories,
-  where each folder is reviewed before it moves to the Trash. The pass looks for git projects
-  only in the usual code folders, a few levels deep, never enters a project or a dependency
-  folder, measures only what it reports, and stops after 15 seconds (about 0.4 s across 96
-  projects on the machine it was written for). It runs only while FastMac is open, like the
-  rest of storage watch, and never sends a notification.
+### Changed
 
-- **Heavy swap.** Mac Health now recommends inspecting memory when swap in use reaches half
-  of installed RAM (and at least 2 GB), and marks it urgent at the full amount. A small Mac
-  can page to disk constantly while macOS still reports normal pressure, so this is measured
-  against RAM rather than inferred from pressure. It adds a recommendation only and leaves the
-  overall health verdict to macOS pressure, storage and thermal state, as before.
+- **Six places instead of 26 screens:** Overview, Clean, Memory, Disk, Apps and Tools, with tabs. Mac
+  Health, Insights, Resources and Advanced Tools became parts of these. The sunburst, flame, bubbles, mind
+  map and age views are gone, and so are Quick Wins and the agent session watcher.
+- **Delete instead of a queue.** Nothing is staged any more. You pick, you confirm once, and choose
+  **Delete** or **Move to Trash**. An app and its data go to the Trash only, because data is matched by name.
+- **Alerts name the cause,** and there are fewer: when memory spills onto a nearly full disk, when the disk
+  is nearly full or soon will be, and when there is a lot to clean. Alerts about busy or growing apps are
+  gone. They are now on by default, and macOS asks for permission at the first start.
+- **Scans are faster,** by about a third on a home folder of 930,000 files. FastMac now reads a whole
+  folder with one call.
+- **Sizes leave out space shared between clones.** APFS copies share blocks with their original, so
+  deleting one can free almost nothing. Clean-up sizes now say what really comes back, for files of 4 MiB
+  and more. Scans still count what is allocated, so totals add up to the disk.
+- **Swap has its own reading** on the overview.
+- **Memory in use leaves out cached files,** which macOS drops when something needs the room, and counts
+  what macOS sets aside at startup. The number is usually lower than before, and charts show a step at the
+  update.
+
+### Safer
+
+- FastMac refuses to delete keys, sign-ins and saved passwords, mail, messages, photo and music
+  libraries, iCloud Drive and other synced folders, and git projects.
+- **Delete every extra copy** leaves alone the copies inside apps, libraries, dependency folders and
+  `~/Library`, where each one is needed. Of the rest one always stays, and so does every copy inside a
+  project until you tick it.
+- iPhone and iPad backups are never listed as data of a removed app, and neither is data of an app that is
+  still installed, or that changed in the last 60 days. A zip in Downloads is never called an installer.
+- What may be the only copy can only go to the Trash: data apps keep in `~/Library`, settings in hidden
+  folders, other disks, iCloud Drive, and folders that hold a project's history, keys, mail, a photo or
+  music library, or something FastMac cannot see into.
+- An extra copy is compared with the one that stays once more, right before it goes.
+- Whether something is in use is asked again before each folder goes. If there was no time to look at every
+  program, it stays.
+- Files locked in Finder are never touched, and what would not go is said and not counted as freed.
+- A project copy left by a coding agent, or an old test run, is only ever offered for you to judge.
+- Safari is no longer offered for removal. It is part of macOS, so only its data would have gone.
+
+### Removed
+
+- The Python command-line tool and its report server. Its delete rules had drifted from the app's.
+  `cli/mactidy` stays.
 
 ## 2.1.0 — storage watch
 

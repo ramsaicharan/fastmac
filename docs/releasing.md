@@ -46,7 +46,7 @@ In GitHub, open **Settings → Secrets and variables → Actions** and add:
 ## 5. Release
 
 ```bash
-git tag v2.0.1 && git push origin v2.0.1
+git tag v3.0.0 && git push origin v3.0.0
 ```
 
 The release workflow imports the certificate into a temporary keychain, builds with the

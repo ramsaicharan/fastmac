@@ -153,8 +153,8 @@ final class LocalModelsService: ObservableObject {
                 do {
                     let values = try await LocalModelClient().models(runtime, token: runtime == .lmStudio ? token : "")
                     found += values
-                    messages[runtime] = values.isEmpty ? "Connected · no loaded models" : "Connected · \(values.count) loaded instance(s)"
-                } catch { messages[runtime] = "Unavailable · " + error.localizedDescription }
+                    messages[runtime] = values.isEmpty ? "Nothing loaded" : "\(values.count) loaded"
+                } catch { messages[runtime] = error is LocalModelError ? error.localizedDescription : "Not running" }
                 guard !Task.isCancelled, generation == epoch else { return }
             }
             models = found; status = messages; busy = false; checkedAt = Date(); task = nil
@@ -171,7 +171,7 @@ final class LocalModelsService: ObservableObject {
         task = Task {
             do {
                 let gone = try await LocalModelClient().unload(model, token: token)
-                actionMessage = gone ? "The runtime no longer lists this instance. Its model files remain on disk." : "The unload request completed, but the instance is still listed or was loaded again."
+                actionMessage = gone ? "Unloaded “\(model.name)”. It is still on the disk." : "The unload request completed, but the instance is still listed or was loaded again."
                 if gone { models.removeAll { $0.id == model.id } }
             } catch { actionMessage = "The unload result could not be confirmed: " + error.localizedDescription }
             acting = false; busy = false; task = nil
@@ -179,49 +179,50 @@ final class LocalModelsService: ObservableObject {
     }
 }
 
+/// Models that Ollama or LM Studio hold in memory right now. Sits inside the AI models page.
 struct LocalModelsView: View {
     @ObservedObject var service: LocalModelsService
     @State private var pending: LoadedLocalModel?
+
+    private var needsToken: Bool { !service.lmToken.isEmpty || service.status[.lmStudio]?.contains("token") == true }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Loaded AI models").font(.title2.bold())
-                        Text("Active runtime instances, separate from downloaded model files.").foregroundStyle(.secondary)
+        Panel(title: "Loaded in memory", detail: "Asks Ollama and LM Studio on this Mac. Their local server has to be running.") {
+            Button(service.busy ? "Asking…" : "Ask again") { service.refresh() }
+                .buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).disabled(service.busy)
+        } content: {
+            if let message = service.actionMessage { Text(message).font(.dsBody).textSelection(.enabled) }
+            ForEach(service.models) { model in
+                HStack(spacing: DS.Space.sm) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(model.name).font(.dsBodyEmphasis).lineLimit(1)
+                        Text([model.runtime.title, model.quantization ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")).font(.dsCaption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(service.busy ? "Checking…" : "Check local runtimes") { service.refresh() }.disabled(service.busy)
+                    Text(model.memoryBytes.map(fmt) ?? "size not reported").font(.dsBody).monospacedDigit()
+                    Button("Unload…") { pending = model }.buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).disabled(service.busy)
                 }
-                Text("Checks Ollama on port 11434 and LM Studio v1 on port 1234, only on this Mac. Start the runtime's local API server first. Other runtimes and custom ports are not queried.").font(.callout).foregroundStyle(.secondary)
-                SecureField("Optional LM Studio API token · kept only for this view session", text: $service.lmToken)
-                    .textFieldStyle(.roundedBorder).disabled(service.busy)
-                ForEach(LocalModelRuntime.allCases) { runtime in
-                    Label("\(runtime.title): \(service.status[runtime] ?? "Not checked")", systemImage: "server.rack").font(.callout)
+            }
+            ForEach(LocalModelRuntime.allCases) { runtime in
+                if !service.models.contains(where: { $0.runtime == runtime }) {
+                    HStack {
+                        Text(runtime.title).font(.dsBodyEmphasis)
+                        Spacer()
+                        Text(service.status[runtime] ?? "").font(.dsBody).foregroundStyle(.secondary).lineLimit(2)
+                    }
                 }
-                if service.busy { ProgressView() }
-                ForEach(service.models) { model in
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text(model.name).font(.headline)
-                            Spacer()
-                            Button("Unload…") { pending = model }.disabled(service.busy)
-                        }
-                        Text("\(model.runtime.title) · \(model.quantization ?? "Quantization unavailable") · instance \(model.instance)").font(.caption).foregroundStyle(.secondary)
-                        Text("Runtime-reported memory: \(model.memoryBytes.map(fmt) ?? "Unavailable") · GPU allocation: \(model.gpuBytes.map(fmt) ?? "Unavailable")").font(.callout).monospacedDigit()
-                    }.padding(18).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
-                }
-                Text("LM Studio's model file size is not a RAM reading. Loaded status does not establish whether inference is currently active. Unloading may interrupt clients; no tokens-per-second or memory-fit estimate is invented.").font(.caption).foregroundStyle(.secondary)
-                if let date = service.checkedAt { Text("Last checked \(date.formatted()) · refresh before relying on this snapshot").font(.caption).foregroundStyle(.secondary) }
-                if let message = service.actionMessage { Text(message).font(.callout).textSelection(.enabled) }
-            }.padding(24)
+            }
+            if needsToken {
+                SecureField("LM Studio token, kept only until you leave this page", text: $service.lmToken).textFieldStyle(.roundedBorder).disabled(service.busy)
+            }
         }
+        .onAppear { if service.checkedAt == nil { service.refresh() } }
         .onDisappear { service.cancelRead() }
-        .alert("Unload this model instance?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })) {
+        .alert("Unload “\(pending?.name ?? "")”?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })) {
             Button("Cancel", role: .cancel) { pending = nil }
             Button("Unload", role: .destructive) { if let model = pending { service.unload(model) }; pending = nil }
         } message: {
-            Text("\(pending?.name ?? "")\nThis can interrupt an app using this runtime. FastMac rechecks the instance, asks the runtime to unload it, then checks the result. Model files stay on disk and the next use may load them again.")
+            Text("This frees its memory. An app that is using it right now will be interrupted. The model stays on the disk.")
         }
     }
 }

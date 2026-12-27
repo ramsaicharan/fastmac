@@ -1,7 +1,7 @@
 # Security policy
 
-FastMac reads your whole disk, can move files to the Trash, quits apps and runs a few admin
-tools behind the macOS password prompt. Security reports are taken seriously.
+FastMac reads your whole disk, deletes files, quits apps and runs a few admin tools behind the
+macOS password prompt. Security reports are taken seriously.
 
 ## Reporting a vulnerability
 
@@ -18,8 +18,10 @@ Only the latest release receives security fixes.
 
 ## Especially in scope
 
-- Anything that moves, deletes or alters a file the safety guard (`Safety.canDelete` in
-  `Sources/FastMac/Analysis.swift`) should have refused.
+- Anything that deletes, moves or alters a file that the rules (`Cleaner` in
+  `Sources/FastMac/Cleaner.swift`) or the safety guard (`Safety.canDelete` in
+  `Sources/FastMac/Analysis.swift`) should have refused, or that deletes for good what may only go to
+  the Trash (`Remover.whyOnlyTrash`).
 - Quitting or signalling a process other than the one the user confirmed.
 - Running an admin command other than the one shown in the confirmation.
 - Any network request to something other than `127.0.0.1`.

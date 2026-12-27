@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let activity = ActivityMonitor(allowsPersistence: !CommandLine.arguments.contains("--app-smoke"))
     /// Smoke runs exercise the real lifecycle but must not read or write the user's state.
     let storage = CommandLine.arguments.contains("--app-smoke") ? StorageWatch.inert : StorageWatch()
+    let ledger = CommandLine.arguments.contains("--app-smoke") ? LedgerMonitor.inert : LedgerMonitor()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppMenu.install()
@@ -39,17 +40,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         Settings.shared.$healthMonitoringEnabled.sink { [weak self] enabled in
             guard let self else { return }
-            if enabled { self.health.start(); self.activity.start() }
-            else { self.health.stop(); self.activity.stop() }
-            self.configureAlerts()
+            if enabled { self.health.start(); self.activity.start(); self.ledger.start() }
+            else { self.health.stop(); self.activity.stop(); self.ledger.stop() }
+            self.configureAlerts(Settings.shared.notificationsEnabled)
         }.store(in: &subscriptions)
         Settings.shared.$notificationsEnabled.sink { [weak self] enabled in
             guard let self else { return }
-            AlertManager.shared.configure(health: self.health, activity: self.activity,
-                enabled: enabled && self.health.isMonitoring && !CommandLine.arguments.contains("--app-smoke"))
+            self.configureAlerts(enabled)
         }.store(in: &subscriptions)
         storage.diskStatus = { [weak self] in self?.health.sample?.storageStatus ?? .unknown }
         storage.onRise = { AlertManager.shared.notifyStorage($0) }
+        storage.cleansByItself = { Settings.shared.cleanDeadDaily }
+        if !CommandLine.arguments.contains("--app-smoke") {
+            // Finish emptying what an earlier run was still deleting when it quit.
+            Task.detached(priority: .utility) { [store] in
+                Remover.finishEarlierWork()
+                guard let one = Remover.strays().first else { return }
+                let name = (one as NSString).lastPathComponent
+                await MainActor.run { store.banner = "“\(name)” changed while FastMac was deleting it, so it was kept. It is in ~/.fastmac/deleting." }
+            }
+        }
         Settings.shared.$storageWatchEnabled.sink { [weak self] enabled in
             guard let self else { return }
             if enabled { self.storage.start() } else { self.storage.stop() }
@@ -58,12 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.activity.applyRetention(days: days)
         }.store(in: &subscriptions)
 
-        menuBar = MenuBarController(health: health, store: store, activity: activity, storage: storage,
+        menuBar = MenuBarController(health: health, store: store, activity: activity, storage: storage, ledger: ledger,
             onNavigate: { [weak self] view in self?.showDashboard(view: view) },
-            onScanHome: { [weak self] in
-                self?.showDashboard(view: .folders)
-                self?.store.scan(path: NSHomeDirectory())
-            },
             onSettings: { [weak self] in self?.showSettings() },
             onUnavailable: { [weak self] in self?.showDashboard() })
 
@@ -97,13 +103,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 contentRect: NSRect(x: 0, y: 0, width: 1160, height: 800),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered, defer: false)
-            created.title = "FastMac — Mac Health"
+            created.title = "FastMac"
             created.isReleasedWhenClosed = false
             created.delegate = self
             created.center()
             created.setFrameAutosaveName("FastMacMain")
             created.contentView = NSHostingView(rootView:
-                ContentView(health: health, aiStorage: aiStorage, activity: activity,
+                ContentView(health: health, aiStorage: aiStorage, activity: activity, storage: storage, ledger: ledger,
                             allowsOnboarding: !CommandLine.arguments.contains("--app-smoke"))
                     .environmentObject(store))
             window = created
@@ -135,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if closed === window {
             store.dashboardActive = false
             store.suspendInteractiveWork()
+            storage.cleaning.close(.window)
             aiStorage.cancel()
             // Destroy the hosting hierarchy: visible-tab process timers must disappear
             // even though the menu bar app remains alive.
@@ -158,7 +165,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidMiniaturize(_ notification: Notification) {
         if notification.object as? NSWindow === window {
             store.dashboardActive = false
-            store.setMemoryVisible(false)
         }
     }
 
@@ -168,7 +174,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidHide(_ notification: Notification) {
         store.dashboardActive = false
-        store.setMemoryVisible(false)
     }
 
     func applicationDidUnhide(_ notification: Notification) {
@@ -183,9 +188,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if store.purgeInFlight {
-            store.banner = "Wait for the move to Trash to finish before quitting."
-            showDashboard(view: .cleanup)
+        if store.removing?.isTaking == true {
+            store.banner = "One moment: things are still being moved."
+            showDashboard()
             return .terminateCancel
         }
         return .terminateNow
@@ -196,15 +201,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         aiStorage.cancel()
         health.stop()
         activity.stop()
+        ledger.stop()
         storage.stop()
         AlertManager.shared.stop()
         menuBar?.shutdown()
     }
 
-    private func configureAlerts() {
-        AlertManager.shared.configure(health: health, activity: activity,
-            enabled: Settings.shared.notificationsEnabled && health.isMonitoring
-                && !CommandLine.arguments.contains("--app-smoke"))
+    private func configureAlerts(_ wanted: Bool) {
+        AlertManager.shared.onOpen = { [weak self] page in self?.showDashboard(view: page) }
+        guard wanted, health.isMonitoring, !CommandLine.arguments.contains("--app-smoke") else { return AlertManager.shared.stop() }
+        AlertManager.shared.start(health: health, ledger: ledger) { [weak self] in self?.storage.cleaning.summary?.offered ?? 0 }
     }
 
     /// Exercises the real native lifecycle without scanning or changing user files.
@@ -241,15 +247,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             record(!applicationShouldTerminateAfterLastWindowClosed(NSApp), "closing window does not quit")
             showDashboard(view: .aiStorage)
             try? await Task.sleep(nanoseconds: 300_000_000)
-            record(window?.isVisible == true && store.view == .aiStorage, "dashboard reopens at AI Storage")
+            record(window?.isVisible == true && store.view == .aiStorage, "dashboard reopens on another screen")
             showDashboard(view: .cleanup)
             try? await Task.sleep(nanoseconds: 300_000_000)
-            for view in [ViewKind.activity, .resources, .projects, .advanced] {
+            for view in [ViewKind.activity, .projects, .performance, .maintenance, .advanced] {
                 showDashboard(view: view)
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                record(window?.isVisible == true && store.view == view, "\(view.title) opens without a disk scan")
+                record(window?.isVisible == true && store.view == view, "\(view.fullTitle) opens without a disk scan")
             }
-            record(!store.progress.running && !store.analysing, "quick routes start no full disk scans")
+            record(!store.progress.running && store.analysing == nil, "quick routes start no full disk scans")
             showSettings()
             try? await Task.sleep(nanoseconds: 200_000_000)
             record(settingsWindow?.isVisible == true, "settings opens as a native window")
@@ -260,12 +266,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try? await Task.sleep(nanoseconds: 120_000_000_000)
                 menuBar?.closePopover()
             } else if CommandLine.arguments.contains("--smoke-hold") {
-                showDashboard(view: .health)
+                // `--smoke-hold projects` keeps that page open; without a name, the first one.
+                let named = CommandLine.arguments.firstIndex(of: "--smoke-hold").flatMap { CommandLine.arguments.dropFirst($0 + 1).first }
+                showDashboard(view: named.flatMap(ViewKind.init) ?? .health)
                 if CommandLine.arguments.contains("--smoke-dark") {
                     window?.appearance = NSAppearance(named: .darkAqua)
                 } else {
                     window?.appearance = NSAppearance(named: .aqua)
                 }
+                if named == "settings" { SettingsWindowController.shared.show() }
                 // Optional bounded hold for inspecting the actual native controls.
                 // Smoke mode still disables history writes and notification requests.
                 try? await Task.sleep(nanoseconds: 45_000_000_000)

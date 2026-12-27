@@ -3,7 +3,7 @@ import Darwin
 
 struct MemorySample {
     var total: Int64 = 0
-    var app: Int64 = 0
+    var app: Int64 = 0            // what apps hold and cached files, together
     var wired: Int64 = 0
     var compressor: Int64 = 0     // RAM the compressor occupies
     var stored: Int64 = 0         // data it holds, uncompressed
@@ -17,15 +17,22 @@ struct MemorySample {
     var swapOutPages: UInt64?
     var at = Date()
 
-    var used: Int64 { app + wired + compressor }
+    /// Copies of files, and memory apps marked as spare. macOS drops them when something needs the room.
+    var cached: Int64 { min(app, fileBacked + purgeable) }
+    var available: Int64 { min(total, free + cached) }
+    /// All the rest, including what macOS sets aside at startup, which its page counters leave out.
+    var used: Int64 { total - available }
+    /// What apps hold themselves.
+    var apps: Int64 { app - cached }
+    /// macOS itself.
+    var system: Int64 { max(0, used - apps - compressor) }
     var ratio: Double { compressor > 0 ? Double(stored) / Double(compressor) : 0 }
-    var reclaimable: Int64 { fileBacked + purgeable }
 
     /// Estimate from wired/compressed and non-reclaimable pages. This is not macOS
     /// memory pressure, which Mac Health reads from the OS pressure event source.
     var estimatedLoadPercent: Double {
         guard total > 0 else { return 0 }
-        let hard = wired + compressor + max(0, app - reclaimable)
+        let hard = wired + compressor + apps
         return min(100, max(0, Double(hard) / Double(total) * 100))
     }
 
@@ -242,5 +249,25 @@ struct ProcessIdentity: Hashable, Sendable {
                                startedSeconds: info.pbi_start_tvsec,
                                startedMicroseconds: info.pbi_start_tvusec,
                                path: String(cString: path))
+    }
+
+    var started: Double { Double(startedSeconds) + Double(startedMicroseconds) / 1_000_000 }
+
+    /// The coding agent this program is, judged by where its file is. Some update themselves
+    /// into a folder of versions, where the file is called "2.1.331" or just "node".
+    var agentName: String? {
+        if path.contains("/claude/versions/") { return "Claude Code" }
+        if path.contains("/cursor-agent/versions/") { return "Cursor agent" }
+        return Self.agent(called: (path as NSString).lastPathComponent)
+    }
+
+    static func agent(called name: String) -> String? {
+        switch name {
+        case "claude": "Claude Code"
+        case "codex": "Codex CLI"
+        case "opencode": "OpenCode"
+        case "cursor-agent": "Cursor agent"
+        default: nil
+        }
     }
 }

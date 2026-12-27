@@ -9,11 +9,9 @@ enum AppHelpersSelfCheck {
         for relative in [".codex", ".codex/sessions", ".codex/sessions/2026/log.jsonl", ".codex/archived_sessions/old.jsonl", ".codex/history.jsonl", ".claude", ".claude/projects/project/session.jsonl"] {
             let path = home + "/" + relative
             check("history guard protects \(relative)", !Safety.canDelete(path).ok)
-            check("history risk discloses data loss for \(relative)", RiskNote.trash(path: path).risk == .risky)
         }
         check("similarly named folder is not mistaken for history", ConversationStorage.owner(of: home + "/.codex/sessions-backup") == nil)
         check("cache siblings remain eligible for review", Safety.canDelete(home + "/.codex/cache/fixture").ok)
-        check("ordinary data is no longer labelled regenerable", RiskNote.trash.risk == .caution)
         check("binary size formatting uses explicit binary units", fmt(1 << 30) == "1.0 GiB" && fmt(1 << 20) == "1.0 MiB")
 
         let desktopPath = "/Applications/Claude.app/Contents/MacOS/Claude"
@@ -59,8 +57,10 @@ enum AppHelpersSelfCheck {
         var many = grouped[0]
         many = PerfAppGroup(name: many.name, pids: Array(101...110), cpuPercent: 0, rss: 100,
             diskRead: 0, diskWrite: 0, lifetimeCPUSeconds: 0, appKey: many.id)
-        let advice = PerfProbe.advisories(groups: [many], system: .init())
-        check("large process counts are not called actively running helpers", !advice.contains { $0.contains("is running") } && advice.contains { $0.contains("waiting helpers") })
+        check("many helpers alone are not worth a note", PerfProbe.advisories(groups: [many], system: .init()).isEmpty)
+        let old = PerfAppGroup(name: "Example", pids: [101], cpuPercent: 0, rss: 100,
+            diskRead: 0, diskWrite: 0, lifetimeCPUSeconds: 7200, appKey: "example")
+        check("hours of processor time are", PerfProbe.advisories(groups: [old], system: .init()) == ["Example has used 2.0 hours of processor time since it started."])
         return lines
     }
 }

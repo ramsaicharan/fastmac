@@ -2,24 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-// Kept as a headless performance probe for the existing shell checks.
-// The live status item subscribes to the shared monitors and never starts a scan.
-struct MenuBarTick {
-    let diskFree: Int64
-    let diskTotal: Int64
-    let pressure: Double
-    let level: MemorySample.Level
-}
-
-enum MenuBarStats {
-    static func sample() -> MenuBarTick {
-        let memory = MemoryProbe.sample()
-        let disk = MemoryProbe.diskFree()
-        return MenuBarTick(diskFree: disk.free, diskTotal: disk.total,
-                           pressure: memory.pressure, level: memory.level)
-    }
-}
-
 /// Semantic colors follow the menu bar's effective appearance, including a theme
 /// change while FastMac is running. Status is communicated by the symbol and words.
 enum MenuBarPresentation {
@@ -94,7 +76,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     static let enabledKey = "FastMac.MenuBarEnabled"
     static let summaryKey = "FastMac.MenuBarSummaryEnabled"
     static let metricKey = "FastMac.MenuBarMetric"
-    static let pollInterval: TimeInterval = 15
 
     private var statusItem: NSStatusItem?
     private var subscriptions: Set<AnyCancellable> = []
@@ -105,7 +86,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let activity: ActivityMonitor
     private let header = HealthMenuHeader()
     private var pauseItem: NSMenuItem?
-    private var queueItem: NSMenuItem?
     private let quickActions = QuickActionsModel()
     private let quickPanel = QuickActionsPanelHost()
     private var presentationGeneration: UInt = 0
@@ -115,24 +95,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         quickPanel.diagnostic + "; status visible=\(statusItem?.isVisible ?? false), anchor window visible=\(statusItem?.button?.window?.isVisible ?? false), anchor=\(String(describing: statusItem?.button?.frame))"
     }
     private let onNavigate: (ViewKind) -> Void
-    private let onScanHome: () -> Void
     private let onSettings: () -> Void
     private let onUnavailable: () -> Void
 
     var isInstalled: Bool { statusItem != nil }
-    var lastTickCost: TimeInterval { health.lastProbeMilliseconds / 1000 }
 
-    init(health: HealthMonitor, store: AppStore, activity: ActivityMonitor? = nil, storage: StorageWatch,
+    private let ledger: LedgerMonitor
+
+    init(health: HealthMonitor, store: AppStore, activity: ActivityMonitor? = nil, storage: StorageWatch, ledger: LedgerMonitor,
          onNavigate: @escaping (ViewKind) -> Void,
-         onScanHome: @escaping () -> Void,
          onSettings: @escaping () -> Void,
          onUnavailable: @escaping () -> Void) {
         self.health = health
         self.storage = storage
+        self.ledger = ledger
         self.store = store
         self.activity = activity ?? ActivityMonitor(allowsPersistence: false)
         self.onNavigate = onNavigate
-        self.onScanHome = onScanHome
         self.onSettings = onSettings
         self.onUnavailable = onUnavailable
         super.init()
@@ -140,6 +119,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             guard let self else { return }
             self.presentationGeneration &+= 1
             self.quickActions.cancelChecks()
+            self.storage.cleaning.close(.popup)
         }
         health.$sample.sink { [weak self] _ in
             // @Published emits before the new value is installed.
@@ -156,9 +136,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 Task { @MainActor in self?.update() }
             }.store(in: &subscriptions)
         }
-        store.$staged.sink { [weak self] _ in
-            Task { @MainActor in self?.update() }
-        }.store(in: &subscriptions)
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in Task { @MainActor in self?.applyDefaults() } }
@@ -200,14 +177,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         info.view = header
         menu.addItem(info)
         menu.addItem(.separator())
-        addRoute("Open Mac Health", .health, to: menu)
-        addRoute("Review AI Model Storage…", .aiStorage, to: menu)
-        addRoute("Find Cache Cleanup…", .quick, to: menu)
-        addRoute("Inspect Running Apps…", .performance, to: menu)
-        addRoute("Review Startup Items…", .startup, to: menu)
-        queueItem = addRoute("Review Cleanup Queue", .cleanup, to: menu)
-        menu.addItem(makeItem("Scan Entire Mac…", #selector(scanMac)))
-        menu.addItem(makeItem("Scan Home Folder…", #selector(scanHome)))
+        for place in Place.allCases { addRoute(place.title, place.tabs[0], to: menu) }
         menu.addItem(.separator())
         pauseItem = makeItem("Pause Monitoring", #selector(toggleMonitoring))
         menu.addItem(pauseItem!)
@@ -302,9 +272,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             header.storage.stringValue = "Storage: unavailable"
         }
         let readingDate = latest?.sampledAt ?? sample?.sampledAt
-        header.cadence.stringValue = paused ? "Paused · last reading retained"
-            : readingDate.map { "Updated \($0.formatted(date: .omitted, time: .standard)) · scans stay manual" }
-                ?? "Reading activity · scans stay manual"
+        header.cadence.stringValue = paused ? "Paused"
+            : readingDate.map { "Updated \($0.formatted(date: .omitted, time: .standard))" }
+                ?? "Reading…"
         if let sample {
             button?.toolTip = "\(title)\n\(sample.statusDetail)\n\(header.cpu.stringValue)\n\(header.memory.stringValue)\n\(header.network.stringValue)\n\(header.storage.stringValue)\n\(header.cadence.stringValue)"
         } else {
@@ -312,8 +282,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         if quickPanel.isShown { quickActions.updateMetrics(snapshot: latest) }
         pauseItem?.title = paused ? "Resume Monitoring" : "Pause Monitoring"
-        queueItem?.title = store.staged.isEmpty ? "Review Cleanup Queue"
-            : "Review Cleanup Queue (\(store.staged.count) · \(fmt(store.stagedBytes)))"
     }
 
     @objc private func statusItemClicked(_ sender: Any?) {
@@ -365,7 +333,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         // Expire old readings, but do no inventory/IO work until the first frame.
         quickActions.updateMetrics(snapshot: activity.latest)
         storage.refreshIfStale()
-        let view = QuickActionsPopover(health: health, activity: activity, model: quickActions, storage: storage,
+        let view = QuickActionsPopover(health: health, activity: activity, model: quickActions, storage: storage, ledger: ledger,
             onNavigate: { [weak self] destination in
                 self?.closePopover()
                 self?.onNavigate(destination)
@@ -391,6 +359,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func refreshPopover() {
+        ledger.refreshIfStale()
         health.refresh()
         activity.refresh()
         quickActions.refresh(snapshot: activity.latest)
@@ -401,11 +370,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard let raw = sender.representedObject as? String,
               let view = ViewKind(rawValue: raw) else { return }
         onNavigate(view)
-    }
-    @objc private func scanHome() { onScanHome() }
-    @objc private func scanMac() {
-        onNavigate(.folders)
-        store.scanMac()
     }
     @objc private func openSettings() { onSettings() }
     @objc private func toggleMonitoring() {

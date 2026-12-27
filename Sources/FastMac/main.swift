@@ -1,7 +1,9 @@
 import SwiftUI
 
-// `swift run FastMac --bench <path>` measures the scanner without opening a window.
 let args = CommandLine.arguments
+if let code = Command.run(args) { exit(code) }
+
+// `swift run FastMac --bench <path>` measures the scanner without opening a window.
 if args.count >= 2, args[1] == "--diagnose-apps" {
     do { try PerformanceDiagnostic.run(seconds: args.count > 2 ? Int(args[2]) ?? 60 : 60) }
     catch { fputs("Diagnosis failed: \(error.localizedDescription)\n", stderr); exit(1) }
@@ -9,6 +11,7 @@ if args.count >= 2, args[1] == "--diagnose-apps" {
 }
 if args.count >= 2, args[1] == "--bench" {
     let target = args.count >= 3 ? args[2] : NSHomeDirectory()
+    FolderReader.usesTheUsualWay = args.count >= 4 && args[3] == "stat"
     let p = ScanProgress()
     let s = Scanner(progress: p)
     let t0 = Date()
@@ -78,14 +81,8 @@ func runChecks(_ title: String, _ lines: [String]) -> Never {
 
 if args.count >= 2, args[1] == "--render-check" {
     _ = NSApplication.shared
-    runChecks("RENDERING", MainActor.assumeIsolated { RenderCheck.run() })
-}
-if args.count >= 2, args[1] == "--health-render-check" {
-    _ = NSApplication.shared
-    let output = args.count >= 3 ? args[2] : ".verification/rendered"
-    runChecks("HEALTH APP RENDERING", MainActor.assumeIsolated {
-        HealthRenderCheck.run(outputDirectory: output)
-    })
+    let output = args.count >= 3 ? args[2] : ".verification/pages"
+    runChecks("PAGES", MainActor.assumeIsolated { PageRenderCheck.run(outputDirectory: output) })
 }
 if args.count >= 2, args[1] == "--quick-actions-check" {
     runChecks("QUICK ACTIONS", QuickActionsSelfCheck.run())
@@ -95,7 +92,7 @@ if args.count >= 2, args[1] == "--layout-check" {
 }
 if args.count >= 2, args[1] == "--navigation-check" {
     _ = NSApplication.shared
-    exit(Int32(MainActor.assumeIsolated { NavigationSelfCheck.run() }))
+    exit(Int32(MainActor.assumeIsolated { NavigationSelfCheck.run(only: args.count >= 3 ? args[2] : nil, pictures: args.count >= 4 ? args[3] : nil) }))
 }
 if args.count >= 2, args[1] == "--quick-panel-check" {
     runChecks("QUICK ACTIONS PLACEMENT", QuickActionsPanelSelfCheck.run())
@@ -124,13 +121,8 @@ if args.count >= 3, args[1] == "--readme-screenshots" {
     _ = NSApplication.shared
     runChecks("README SCREENSHOTS", MainActor.assumeIsolated {
         QuickActionsRenderCheck.run(outputDirectory: args[2], scale: 2)
-            + FeatureRenderCheck.run(outputDirectory: args[2], scale: 2)
+            + PageRenderCheck.run(outputDirectory: args[2], scale: 2)
     })
-}
-if args.count >= 2, args[1] == "--feature-render-check" {
-    _ = NSApplication.shared
-    let output = args.count >= 3 ? args[2] : ".verification/features"
-    runChecks("NEW FEATURE RENDERING", MainActor.assumeIsolated { FeatureRenderCheck.run(outputDirectory: output) })
 }
 if args.count >= 2, args[1] == "--priv-check"    { runChecks("PRIVILEGED ACTIONS", PrivilegedSelfCheck.run()) }
 if args.count >= 2, args[1] == "--risk-check"    { runChecks("RISK VOCABULARY", RiskSelfCheck.run()) }
@@ -146,7 +138,7 @@ if args.count >= 2, args[1] == "--process-action-check" { runChecks("PROCESS ACT
 if args.count >= 2, args[1] == "--history-check" { runChecks("SCAN HISTORY", HistorySelfCheck.run()) }
 if args.count >= 2, args[1] == "--activity-check" { runChecks("ACTIVITY HISTORY", ActivityHistorySelfCheck.run()) }
 if args.count >= 2, args[1] == "--activity-trends-check" { runChecks("ACTIVITY TRENDS", ActivityTrendsSelfCheck.run()) }
-if args.count >= 2, args[1] == "--activity-alert-check" { runChecks("ACTIVITY ALERTS", ActivityAlertSelfCheck.run()) }
+if args.count >= 2, args[1] == "--alert-check" { runChecks("ALERTS", MainActor.assumeIsolated { AlertSelfCheck.run() }) }
 if args.count >= 2, args[1] == "--resource-check" { runChecks("RESOURCES", ResourceSelfCheck.run()) }
 if args.count >= 2, args[1] == "--advanced-check" { runChecks("ADVANCED TOOLS", AdvancedResourcesSelfCheck.run()) }
 // One synchronous pass of every storage-watch tier against this Mac, with timings.
@@ -158,13 +150,8 @@ if args.count >= 2, args[1] == "--storage-watch-now" {
     let temp = TempBrowserProfiles.read()
     print("  frequent tier: \(ms(t))  (temp folder: \(temp.idle.count) idle, \(temp.active) in use)")
     t = Date()
-    var caches: [String: CacheReading] = [:]
-    for cache in WatchedCache.all {
-        let paths = cache.absolutePaths.filter { FileManager.default.fileExists(atPath: $0) }
-        guard !paths.isEmpty else { continue }
-        caches[cache.id] = CacheReading(bytes: paths.reduce(Int64(0)) { $0 + Analysis.sizeOf($1) }, previous: nil)
-    }
-    print("  daily caches:  \(ms(t))  (\(caches.count) present)")
+    let clean = CleanSummary(at: Date(), items: Cleaner.look())
+    print("  daily clean:   \(ms(t))  (\(clean.lines.count) lines, \(fmt(clean.offered)) on offer)")
     t = Date()
     let apps = DormantApps.inventory(previous: [:])
     print("  daily apps:    \(ms(t))  (\(apps.count) apps, first pass — later passes reuse unchanged sizes)")
@@ -173,20 +160,25 @@ if args.count >= 2, args[1] == "--storage-watch-now" {
     print("  daily leftovers: \(ms(t))  (\(leftovers.projectsSeen) projects, \(leftovers.items.count) items, \(fmt(leftovers.bytes))\(leftovers.truncated ? ", time limit reached" : ""))")
     let history = History.loadAll()
     MainActor.assumeIsolated {
-        let watch = StorageWatch(persists: false, startsTimers: false)
+        let watch = StorageWatch.inert
         let sample = HealthProbe.sample()
         watch.diskStatus = { sample.storageStatus }
-        watch.seed(temp: temp, caches: caches, apps: apps, history: history, leftovers: leftovers, free: disk.free)
+        watch.seed(clean: clean, apps: apps, history: history, leftovers: leftovers, free: disk.free)
         print("\n  \(watch.findings.count) finding(s) · \(watch.popupFindings.count) for the popup · disk \(sample.storageStatus.rawValue)")
         for f in watch.findings {
             print("    [\(f.urgency.rawValue)] \(f.title)\(f.sizeText.map { " — " + $0 } ?? "")")
             print("        \(f.detail)")
-            if let b = f.blockedReason { print("        blocked: \(b)") }
         }
     }
     exit(0)
 }
 if args.count >= 2, args[1] == "--storage-watch-check" { runChecks("STORAGE WATCH", StorageWatchSelfCheck.run()) }
+if args.count >= 2, args[1] == "--ledger-check" {
+    runChecks("LEDGER (MEMORY BY PROJECT, IDLE SERVERS)", LedgerSelfCheck.run())
+}
+if args.count >= 2, args[1] == "--command-check" { runChecks("COMMANDS", CommandSelfCheck.run()) }
+if args.count >= 2, args[1] == "--clean-check"   { runChecks("DELETING", CleanerSelfCheck.run() + RemovalSelfCheck.run()) }
+if args.count >= 2, args[1] == "--reader-check"  { runChecks("FOLDER READER", FolderReaderSelfCheck.run()) }
 if args.count >= 2, args[1] == "--leftovers-check" { runChecks("PROJECT LEFTOVERS", ProjectLeftoversSelfCheck.run()) }
 if args.count >= 2, args[1] == "--activity-export-check" { runChecks("ACTIVITY EXPORT", ActivityExportSelfCheck.run()) }
 if args.count >= 2, args[1] == "--activity-monitor-check" {
@@ -198,21 +190,17 @@ if args.count >= 2, args[1] == "--activity-monitor-check" {
 }
 
 if args.count >= 2, args[1] == "--disk-overview-check" { runChecks("DISK OVERVIEW", DiskOverviewSelfCheck.run()) }
-if args.count >= 2, args[1] == "--insights-check" { runChecks("INSIGHTS", InsightsSelfCheck.run()) }
-if args.count >= 2, args[1] == "--insights-async-check" {
-    Task { runChecks("INSIGHTS ASYNC", await InsightsSelfCheck.asyncChecks()) }
+if args.count >= 2, args[1] == "--details-check" { runChecks("DETAILS", DetailsSelfCheck.run()) }
+if args.count >= 2, args[1] == "--details-async-check" {
+    Task { runChecks("DETAILS, ASYNC", await DetailsSelfCheck.asyncChecks()) }
     dispatchMain()
 }
 if args.count >= 2, args[1] == "--clone-check" { runChecks("CLONE SIZE", CloneSizeSelfCheck.run()) }
-if args.count >= 2, args[1] == "--agent-observation-check" {
-    let sample = AgentObservationProbe.capture()
-    print("Observed \(sample.processes.count) readable processes in \(sample.milliseconds) ms; limited=\(sample.limited). No session tracking or actions executed.")
-    exit(0)
-}
 
 if args.count >= 2, args[1] == "--checkall" {
     var all: [String] = []
-    all += InsightsSelfCheck.run()
+    all += DetailsSelfCheck.run()
+    all += LedgerSelfCheck.run()
     all += DiskOverviewSelfCheck.run()
     all += StartupSelfCheck.run()
     all += PerfSelfCheck.run()
@@ -231,12 +219,17 @@ if args.count >= 2, args[1] == "--checkall" {
     all += HistorySelfCheck.run()
     all += ActivityHistorySelfCheck.run()
     all += ActivityTrendsSelfCheck.run()
-    all += ActivityAlertSelfCheck.run()
+    all += MainActor.assumeIsolated { AlertSelfCheck.run() }
     all += ResourceSelfCheck.run()
     all += AdvancedResourcesSelfCheck.run()
     all += ActivityExportSelfCheck.run()
     all += StorageWatchSelfCheck.run()
     all += CloneSizeSelfCheck.run()
+    all += FolderReaderSelfCheck.run()
+    all += CleanerSelfCheck.run()
+    all += RemovalSelfCheck.run()
+    all += CommandSelfCheck.run()
+    all += ProjectLeftoversSelfCheck.run()
     runChecks("ALL FEATURE CHECKS", all)
 }
 
@@ -262,6 +255,13 @@ if args.count >= 2, args[1] == "--live" {
     }
     for a in PerfProbe.advisories(groups: r.groups, system: r.system).prefix(5) { print("        - \(a)") }
     exit(0)
+}
+
+// A mistyped flag must say so. It used to open the app, which looks like a check that hangs.
+let appFlags: Set<String> = ["--dashboard", "--app-smoke", "--smoke-popup", "--smoke-hold", "--smoke-dark"]
+if let unknown = args.dropFirst().first(where: { $0.hasPrefix("--") && !appFlags.contains($0) }) {
+    FileHandle.standardError.write(Data("FastMac does not know \(unknown).\n".utf8))
+    exit(64)
 }
 
 FastMacApp.launch()

@@ -127,16 +127,16 @@ struct HealthSample {
             reasons.append("\(fmt(diskFree)) of storage is free")
         }
         if memoryStatus == .critical || memoryStatus == .attention {
-            reasons.append("macOS reports \(memoryPressure.title.lowercased()) memory pressure")
+            reasons.append("memory pressure is \(memoryPressure.title.lowercased())")
         }
         if thermalStatus == .critical || thermalStatus == .attention {
-            reasons.append("thermal state is \(thermalTitle.lowercased())")
+            reasons.append("heat is \(thermalTitle.lowercased())")
         }
         if !reasons.isEmpty { return reasons.joined(separator: " · ") + "." }
         if status == .unknown {
-            return "Available readings look comfortable. Unavailable readings are marked below."
+            return "What FastMac could read is fine. The rest is marked below."
         }
-        return "Storage headroom, macOS memory pressure, and thermal state look comfortable."
+        return "Free space, memory and heat are all fine."
     }
 }
 
@@ -195,6 +195,13 @@ enum HealthProbe {
     }
 }
 
+extension HealthStatus {
+    /// Worst first. An unavailable reading ranks above a comfortable one.
+    var priority: Int {
+        switch self { case .critical: 3; case .attention: 2; case .unknown: 1; case .comfortable: 0 }
+    }
+}
+
 struct HealthRecommendation: Identifiable {
     let id: String
     let title: String
@@ -206,62 +213,27 @@ struct HealthRecommendation: Identifiable {
 }
 
 enum HealthRecommendations {
-    /// Pure policy; generic inspections do not claim an issue before it is measured.
-    static func make(sample: HealthSample?, stagedCount: Int = 0) -> [HealthRecommendation] {
+    /// Only problems that were measured. Nothing is suggested "just in case".
+    static func make(sample: HealthSample?) -> [HealthRecommendation] {
+        guard let sample else { return [] }
         var result: [HealthRecommendation] = []
-        if let sample, sample.memoryStatus == .attention || sample.memoryStatus == .critical {
-            result.append(HealthRecommendation(
-                id: "memory-pressure", title: "Reduce current memory demand",
-                detail: "macOS reports \(sample.memoryPressure.title.lowercased()) pressure. Inspect memory use, then close apps or model sessions you no longer need.",
-                buttonTitle: "Inspect memory", icon: "memorychip", destination: .memory,
-                urgency: sample.memoryStatus))
+        func add(_ id: String, _ status: HealthStatus, _ title: String, _ detail: String, _ button: String, _ icon: String, _ place: ViewKind) {
+            guard status == .attention || status == .critical else { return }
+            result.append(HealthRecommendation(id: id, title: title, detail: detail, buttonTitle: button, icon: icon, destination: place, urgency: status))
         }
-        if let sample, sample.swapLoad == .attention || sample.swapLoad == .critical {
-            let share = Int((Double(sample.memory.swapUsed) / Double(sample.memory.total) * 100).rounded())
-            result.append(HealthRecommendation(
-                id: "heavy-swap", title: "Memory demand is beyond your RAM",
-                detail: "\(fmt(sample.memory.swapUsed)) is swapped to disk, \(share)% of this Mac’s \(fmt(sample.memory.total)). Apps are waiting on the disk. Close apps and agent sessions you no longer need; a restart clears swap.",
-                buttonTitle: "See what holds memory", icon: "arrow.left.arrow.right", destination: .memory,
-                urgency: sample.swapLoad))
-        }
-        if let sample, sample.thermalStatus == .attention || sample.thermalStatus == .critical {
-            result.append(HealthRecommendation(
-                id: "thermal", title: "Review work keeping your Mac warm",
-                detail: "macOS reports a \(sample.thermalTitle.lowercased()) thermal state. Inspect CPU use and pause optional builds or model inference if needed.",
-                buttonTitle: "Inspect performance", icon: "thermometer.medium", destination: .performance,
-                urgency: sample.thermalStatus))
-        }
-        if let sample, sample.storageStatus == .attention || sample.storageStatus == .critical {
-            result.append(HealthRecommendation(
-                id: "storage-headroom", title: "Make room for apps and swap",
-                detail: "\(fmt(sample.diskFree)) is free. Review measured cleanup candidates and keep the files and models you still use.",
-                buttonTitle: "Find cleanup candidates", icon: "internaldrive", destination: .quick,
-                urgency: sample.storageStatus))
-        }
-        if stagedCount > 0 {
-            result.append(HealthRecommendation(
-                id: "cleanup-queue", title: "Review your cleanup queue",
-                detail: "\(stagedCount) item\(stagedCount == 1 ? " is" : "s are") queued. Review the exact paths before moving them to the Trash.",
-                buttonTitle: "Review queue", icon: "tray.full", destination: .cleanup, urgency: .comfortable))
-        }
-        result.append(HealthRecommendation(
-            id: "ai-storage", title: "Inspect AI app and model storage",
-            detail: "Measure local models and selected AI app caches. Findings appear after you request the targeted scan.",
-            buttonTitle: "Review AI storage", icon: "sparkles", destination: .aiStorage, urgency: .comfortable))
-        result.append(HealthRecommendation(
-            id: "startup", title: "Review what starts with your Mac",
-            detail: "Inspect login and background items. Disable only the services you recognize and no longer need.",
-            buttonTitle: "Review startup items", icon: "power", destination: .startup, urgency: .comfortable))
-        if !result.contains(where: { $0.id == "thermal" }) {
-            result.append(HealthRecommendation(
-                id: "performance", title: "Find busy apps and helper processes",
-                detail: "Open live performance when you feel a slowdown to measure CPU, memory, and process activity.",
-                buttonTitle: "Inspect performance", icon: "speedometer", destination: .performance, urgency: .comfortable))
-        }
-        result.append(HealthRecommendation(
-            id: "caches", title: "Review caches and build artifacts",
-            detail: "Measure browser caches, developer caches, old installers, and other categories before choosing what to clean.",
-            buttonTitle: "Review storage categories", icon: "square.stack.3d.up", destination: .categories, urgency: .comfortable))
+        add("memory-pressure", sample.memoryStatus, "Memory is running short",
+            "macOS reports \(sample.memoryPressure.title.lowercased()) memory pressure. Close what you no longer need.",
+            "See what holds memory", "memorychip", .projects)
+        let share = sample.memory.total > 0 ? Int((Double(sample.memory.swapUsed) / Double(sample.memory.total) * 100).rounded()) : 0
+        add("heavy-swap", sample.swapLoad, "More is open than fits in memory",
+            "\(fmt(sample.memory.swapUsed)) of memory is on the disk, \(share)% of this Mac’s \(fmt(sample.memory.total)). That slows everything and uses up free space.",
+            "See what holds memory", "arrow.left.arrow.right", .projects)
+        add("thermal", sample.thermalStatus, "This Mac is running hot",
+            "macOS says heat is \(sample.thermalTitle.lowercased()), and may slow things down.",
+            "See what is busy", "thermometer.medium", .performance)
+        add("storage-headroom", sample.storageStatus, "Free space is low",
+            "\(fmt(sample.diskFree)) is free. Apps and memory both need some of it.",
+            "See what can go", "internaldrive", .cleanup)
         return result
     }
 }

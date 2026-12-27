@@ -16,7 +16,7 @@ struct SettingsView: View {
         Form {
             Section {
                 Toggle("Start in the menu bar", isOn: $settings.startInMenuBar)
-                Toggle("Launch FastMac at login", isOn: Binding(
+                Toggle("Open FastMac at login", isOn: Binding(
                     get: { loginStatus == .enabled || loginStatus == .requiresApproval },
                     set: { enabled in updateLoginItem(enabled) }
                 ))
@@ -35,29 +35,32 @@ struct SettingsView: View {
                 }
             } header: { Text("Running FastMac") }
             footer: {
-                Text("The startup choice applies on the next launch. Closing the dashboard keeps FastMac in the menu bar; use Quit FastMac to stop it. Login launch stays off until you enable it.")
+                Text("Closing the dashboard keeps FastMac in the menu bar. Quit FastMac stops it.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
             Section {
-                Toggle("Monitor Mac health in the background", isOn: $settings.healthMonitoringEnabled)
+                Toggle("Measure memory, CPU and storage in the background", isOn: $settings.healthMonitoringEnabled)
                 Toggle("Show status beside the menu bar icon", isOn: $settings.menuBarSummaryEnabled)
                 Picker("Menu bar readout", selection: $settings.menuBarMetric) {
                     Text("Health status").tag("status"); Text("CPU").tag("cpu")
                     Text("Memory").tag("memory"); Text("Network").tag("network")
                     Text("Free storage").tag("storage")
                 }.disabled(!settings.menuBarSummaryEnabled)
-            } header: { Text("Menu bar and monitoring") }
+            } header: { Text("Menu bar") }
             footer: {
-                Text("Monitoring reads system and readable process counters every 15 seconds without scanning folders. Pausing stops both health and activity sampling. Disk and AI scans remain manual.")
+                Text("One reading every 15 seconds. It never scans folders.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
             Section {
-                Toggle("Watch storage for leaks and growing caches", isOn: $settings.storageWatchEnabled)
-            } header: { Text("Storage watch") }
+                Toggle("Look for files to clean once a day", isOn: $settings.storageWatchEnabled)
+                Toggle("Delete dead files every day without asking", isOn: $settings.cleanDeadDaily)
+                    .disabled(!settings.storageWatchEnabled)
+                Button("Show the log of deleted files") { NSWorkspace.shared.activateFileViewerSelecting([Audit.url]) }
+            } header: { Text("Cleaning") }
             footer: {
-                Text("Every 30 minutes FastMac notes your free space and lists the top level of your temp folder, without measuring sizes. About once a day, at low priority, it measures a short fixed list of cache folders and checks which large apps you haven’t opened in months. It never scans your documents and never removes anything on its own — fixes in the menu bar move items to the Trash after you confirm.")
+                Text("Dead files are browser profiles left by tests, test cache for files that no longer exist, and copies replaced by newer ones. Nothing can use them again. They are deleted for good, not moved to the Trash. Everything else is deleted only when you press Delete.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -66,25 +69,26 @@ struct SettingsView: View {
                 Picker("Keep recordings", selection: $settings.activityRetentionDays) {
                     Text("1 day").tag(1); Text("7 days").tag(7); Text("30 days").tag(30)
                 }
-                Text("Stored only on this Mac, bounded to 100 MB. Clear recordings and export them from Activity History. App grouping identifiers can include local application paths; command arguments and project folders are not recorded.")
-                    .font(.caption).foregroundStyle(.secondary)
             } header: { Text("Activity history") }
+            footer: {
+                Text("Stays on this Mac, 100 MB at most. It holds app names and paths, never command arguments or project folders.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             Section {
-                Toggle("Notify me about sustained resource problems", isOn: $settings.notificationsEnabled)
-                Text(alerts.authorizationStatus).font(.caption).foregroundStyle(.secondary)
-                if let until = alerts.snoozedUntil {
-                    Text("Alerts snoozed until \(until.formatted(date: .omitted, time: .shortened)).")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Resume alerts") { alerts.resumeAlerts() }
-                } else {
-                    Button("Snooze alerts for 1 hour") { alerts.snooze() }
-                        .disabled(!settings.notificationsEnabled)
+                Toggle("Tell me before this Mac runs out of space", isOn: $settings.notificationsEnabled)
+                switch alerts.access {
+                case .denied:
+                    Text("macOS is blocking alerts from FastMac.").font(.caption).foregroundStyle(.orange)
+                    Button("Open Notification Settings…") {
+                        URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension").map { _ = NSWorkspace.shared.open($0) }
+                    }
+                case .unavailable(let why): Text(why).font(.caption).foregroundStyle(.secondary)
+                case .off, .asking, .allowed: EmptyView()
                 }
-                if let error = alerts.error { Text(error).font(.caption).foregroundStyle(.secondary) }
-            } header: { Text("Notifications") }
+            } header: { Text("Alerts") }
             footer: {
-                Text("Optional alerts use macOS memory pressure, low storage, storage filling quickly, leftover browser test profiles, fast-growing caches and sustained app activity. Monitoring must be enabled. Notifications never quit apps or remove files.")
+                Text("When memory spills onto a nearly full disk, when under 5 GiB is left or soon will be, and when there is a lot to clean. Each one names the cause. An alert never stops or deletes anything.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -92,33 +96,21 @@ struct SettingsView: View {
                 fdaRow
             } header: { Text("Full Disk Access") }
             footer: {
-                Text("Full Disk Access is optional and macOS remembers your permission choices. Check access when a scan cannot read protected folders such as Mail or parts of Library. This check is best-effort; opening Settings does not check protected folders.")
+                Text("Optional. Without it, a scan cannot measure protected folders such as Mail.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section {
-                Label("Reviewed items move to the Trash", systemImage: "trash")
-                Text("FastMac asks before moving your cleanup queue. Trash remains recoverable until you empty it in Finder; moving items there does not free volume space.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button("Reveal Cleanup Log") {
-                    NSWorkspace.shared.activateFileViewerSelecting([Audit.url])
-                }
-            } header: { Text("Cleanup") }
-            footer: {
-                Text("Scans and health monitoring never remove files. Protected paths are checked again before each move. Recent cleanup actions are recorded locally in ~/.fastmac/cleanup.log.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
         .frame(minWidth: 520, idealWidth: 560, minHeight: 580, idealHeight: 640)
-        .onAppear(perform: refreshLoginStatus)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshLoginStatus()
-        }
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
 
-    private func refreshLoginStatus() {
+    /// Both answers live in System Settings, so read them again on the way back from there.
+    private func refresh() {
         if settings.supportsLaunchAtLogin { loginStatus = settings.launchAtLoginStatus }
+        alerts.readAccess()
     }
 
     private func updateLoginItem(_ enabled: Bool) {

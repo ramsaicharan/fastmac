@@ -36,6 +36,8 @@ enum ProjectLeftoversSelfCheck {
         dir(game + "/output/film/renders"); file(game + "/output/film/renders/final.mp4", bytes: 1_200_000)
         dir(game + "/output/film/capture"); file(game + "/output/film/capture/frame-0001.jpg")
         dir(game + "/output/film", ageDays: 30)                    // oldest of all, still a deliverable
+        dir(game + "/output/archive-worktrees-2026-11-14"); file(game + "/output/archive-worktrees-2026-11-14/only-copy.patch")
+        dir(game + "/output/archive-worktrees-2026-11-14", ageDays: 40)   // saved on purpose
         // A project nested inside the game, and one deeper than the walk goes.
         dir(game + "/tools/inner/.git"); dir(game + "/tools/inner/audit/a"); dir(game + "/tools/inner/audit/b")
         dir(game + "/tools/inner/audit/c"); dir(game + "/tools/inner/audit/d"); file(game + "/tools/inner/audit/a/x.png")
@@ -72,9 +74,10 @@ enum ProjectLeftoversSelfCheck {
                 .allSatisfy { $0.tool != "Claude Code" }, "no copy is measured once the time limit has passed")
 
         let group = ProjectLeftovers.categoryGroup(reading, elapsed: 0)
-        check(group.findings.first { $0.id.hasSuffix("/audit/run1") }?.tier == "safe", "an ignored old run is offered as safe")
-        check(group.findings.first { $0.id.hasSuffix("/output/pass1") }?.tier == "review", "a possibly tracked run needs review")
-        check(group.findings.first { $0.id.hasSuffix("/t3-1234") }?.tier == "review", "a working copy always needs review")
+        check(!paths.contains { $0.contains("archive-worktrees") }, "a folder named as an archive is never a candidate, however old")
+        check(group.findings.first { $0.id.hasSuffix("/audit/run1") }?.detail.contains("only copy") == true,
+              "a run git ignores is described as the only copy, not as safe")
+        check(group.findings.first { $0.id.hasSuffix("/t3-1234") }?.detail.contains("never pushed") == true, "a working copy warns about unpushed work")
 
         let empty = ProjectLeftovers.read(home: home, roots: [home + "/code"], now: now)
         check(empty.cleanupItems.isEmpty, "the default 50 MB floor hides small leftovers")
@@ -90,7 +93,7 @@ enum ProjectLeftoversSelfCheck {
                                                              item(.agentWorktree, 3 * gb)]))
         let runs = big.first { $0.id == "leftovers-runs" }
         check(runs?.urgency == .attention && runs?.bytes == 6 * gb, "6 GB of runs and captures needs attention")
-        check(runs?.action == .open(.categories), "runs open Categories for review, never a one-click delete")
+        check(runs?.action == .open(.cleanup), "runs open a screen for review, never a one-click delete")
         check(big.first { $0.id == "leftovers-worktrees" }?.urgency == .comfortable, "3 GB of working copies is shown quietly")
         check(big.allSatisfy { !StorageWatchPolicy.notifiable($0, previouslyNotified: nil) }, "leftovers never send a notification")
         var mixed = item(.agentWorktree, 2 * gb); mixed.tool = "Claude Code"

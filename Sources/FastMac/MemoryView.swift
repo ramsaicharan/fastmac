@@ -1,238 +1,165 @@
 import SwiftUI
 
+/// Where the memory went, by project and by app, and the servers nobody is connected to.
 struct MemoryView: View {
-    @EnvironmentObject var store: AppStore
     @ObservedObject var health: HealthMonitor
-    @State private var pendingQuit: ProcGroup?
-    @State private var quitResult: QuitResult?
-    @State private var quittingGroupID: String?
+    @ObservedObject var ledger: LedgerMonitor
+    var refreshes = true
+    @State private var open: Set<String>
+    @State private var stopping: Ledger.Server?
 
-    private struct QuitResult: Identifiable { let id = UUID(); let title: String; let body: String }
-
-    private var levelColor: Color {
-        (health.sample?.memoryStatus ?? .unknown).color
+    init(health: HealthMonitor, ledger: LedgerMonitor, refreshes: Bool = true, open: Set<String> = []) {
+        self.health = health; self.ledger = ledger; self.refreshes = refreshes
+        _open = State(initialValue: open)
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("RAM metrics use macOS kernel and process APIs; opening this tab does not scan your home folder or read the disk map.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.accentColor.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                // verdict
-                HStack(spacing: 8) {
-                    Circle().fill(levelColor).frame(width: 8, height: 8)
-                    Text("macOS memory pressure: \(health.sample?.memoryPressure.title ?? "Unavailable")").font(.callout)
+        ScrollView { snapshotContent }
+            .task {
+                // More often than in the background, and only while someone is looking.
+                while refreshes, !Task.isCancelled {
+                    ledger.refreshIfStale(10)
+                    try? await Task.sleep(for: .seconds(12))
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(levelColor.opacity(0.10))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(levelColor.opacity(0.35)))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                // headline cards
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 172), spacing: 11)], spacing: 11) {
-                    StatCard(label: "In use", value: fmt(store.mem.used),
-                             sub: "of \(fmt(store.mem.total)) installed",
-                             bar: Double(store.mem.used) / Double(max(store.mem.total, 1)),
-                             tint: levelColor)
-                    StatCard(label: "Estimated memory load",
-                             value: String(format: "%.0f%%", store.mem.estimatedLoadPercent),
-                             sub: "\(fmt(store.mem.free)) free · \(fmt(store.mem.reclaimable)) reclaimable",
-                             bar: store.mem.estimatedLoadPercent / 100, tint: levelColor)
-                    StatCard(label: "Compressor",
-                             value: String(format: "%.1f×", store.mem.ratio),
-                             sub: "\(fmt(store.mem.stored)) squeezed into \(fmt(store.mem.compressor))",
-                             bar: nil, tint: .yellow)
-                    StatCard(label: "Swap on disk", value: fmt(store.mem.swapUsed),
-                             sub: "of \(fmt(store.mem.swapTotal)) allocated",
-                             bar: Double(store.mem.swapUsed) / Double(max(store.mem.swapTotal, 1)),
-                             tint: .blue)
+            }
+            .confirmationDialog("Stop \(stopping?.title ?? "this server")?", isPresented: Binding(get: { stopping != nil }, set: { if !$0 { stopping = nil } }), titleVisibility: .visible) {
+                Button("Stop server", role: .destructive) { if let server = stopping { ledger.stop([server]) { _ in .evenInUse } }; stopping = nil }
+                Button("Cancel", role: .cancel) { stopping = nil }
+            } message: {
+                if let server = stopping {
+                    Text("\(server.connections > 0 ? "Something is connected to it, perhaps an open page. " : "")It is asked to quit. No files change.")
                 }
+            }
+    }
 
-                Text("Health severity follows macOS memory pressure, as on Mac Health. Occupancy, estimated load and swap are accounting details; high usage alone does not mean a problem.")
-                    .font(.caption2).foregroundStyle(.secondary)
-
-                // breakdown
-                Text("Breakdown").font(.headline)
-                GeometryReader { g in
-                    let t = Double(max(store.mem.total, 1))
-                    HStack(spacing: 0) {
-                        seg(g.size.width * Double(store.mem.app) / t, .blue)
-                        seg(g.size.width * Double(store.mem.wired) / t, .purple)
-                        seg(g.size.width * Double(store.mem.compressor) / t, .yellow)
-                        seg(g.size.width * Double(store.mem.free) / t, Color.secondary.opacity(0.3))
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+    var snapshotContent: some View {
+        PageContent {
+            if let sample = health.sample { summary(sample) }
+            if let outcome = ledger.outcome { DoneCard(text: outcome) { ledger.outcome = nil } }
+            if !ledger.idle.isEmpty {
+                Panel(title: "Idle servers", detail: "Nothing is connected to these. You can start one again when you need it.") {
+                    ServerRows(ledger: ledger)
+                    ServerButtons(ledger: ledger)
                 }
-                .frame(height: 32)
-                HStack(spacing: 16) {
-                    legend(.blue, "App", store.mem.app)
-                    legend(.purple, "Wired", store.mem.wired)
-                    legend(.yellow, "Compressed", store.mem.compressor)
-                    legend(Color.secondary.opacity(0.3), "Free", store.mem.free)
-                }
-
-                // history
-                let minutes = store.history.count > 1
-                    ? store.history.last!.at.timeIntervalSince(store.history.first!.at) / 60 : 0
-                Text("Last \(String(format: "%.1f", minutes)) minutes")
-                    .font(.headline).padding(.top, 6)
-                MemoryChart(history: store.history)
-                    .frame(height: 120)
-                    .background(Color.primary.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                // processes
-                Text("Top consumers, grouped by app").font(.headline).padding(.top, 6)
-                VStack(spacing: 0) {
-                    ForEach(store.procs) { p in
-                        HStack {
-                            Text(p.name).lineLimit(1)
-                            Spacer()
-                            Text("\(p.count)").monospacedDigit()
-                                .foregroundStyle(p.count > 20 ? .orange : .secondary)
-                                .frame(width: 44, alignment: .trailing)
-                            Text(fmt(p.rss)).monospacedDigit().frame(width: 84, alignment: .trailing)
-                            Text(String(format: "%.1f%%", p.share)).font(.caption)
-                                .foregroundStyle(.secondary).frame(width: 52, alignment: .trailing)
-                            if p.signalable, !p.pids.isEmpty {
-                                Button("Quit") { pendingQuit = p }
-                                    .buttonStyle(.bordered).controlSize(.small)
-                                    .disabled(quittingGroupID != nil)
-                                    .help("Ask the application to quit, or send SIGTERM to its processes when no application is registered.")
-                            } else {
-                                RiskBadge(risk: .blocked, note: .needsAdmin, compact: true)
-                                    .help("This group contains unowned, unreadable, or FastMac processes and cannot be quit here.")
-                            }
+            }
+            if let owners = ledger.ledger?.owners, !owners.isEmpty {
+                Panel(title: "By project and app") {
+                    InfoButton("What each program really holds, including memory macOS has compressed or moved to disk. That is why the total can be more than this Mac has. Programs belonging to other users and to macOS itself are not listed.")
+                } content: {
+                    VStack(spacing: 0) {
+                        ForEach(owners) { owner in
+                            row(owner, largest: owners[0].bytes)
+                            if owner.id != owners.last?.id { Divider() }
                         }
-                        .padding(.vertical, 4)
-                        Divider()
                     }
                 }
-                Text("""
-                     Resident memory sums can count shared pages more than once. Process counts \
-                     include waiting helpers and do not measure active work. Select an app in \
-                     Performance to review its helper states, CPU and memory footprint.
-                     """)
-                    .font(.caption2).foregroundStyle(.tertiary)
+            } else {
+                Text("Reading what runs on this Mac…").font(.dsBody).foregroundStyle(.secondary)
+            }
+        }
+    }
 
-                // disk
-                Text("Disk").font(.headline).padding(.top, 6)
-                if store.diskAvailable {
-                    let usedPct = Double(store.diskTotal - store.diskFree) / Double(store.diskTotal)
-                    HStack {
-                        Text("Free").foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(fmt(store.diskFree)) of \(fmt(store.diskTotal))").monospacedDigit()
+    // MARK: Summary
+
+    private func summary(_ sample: HealthSample) -> some View {
+        let memory = sample.memory, total = Double(max(1, memory.total))
+        let parts: [(String, Int64, Color)] = [("Apps", memory.apps, DS.Palette.accent), ("macOS", memory.system, .purple),
+                                               ("Compressed", memory.compressor, DS.Palette.warning), ("Available", memory.available, DS.Palette.fillStrong)]
+        return VStack(alignment: .leading, spacing: DS.Space.sm) {
+            HStack(alignment: .firstTextBaseline, spacing: DS.Space.xs) {
+                Text("\(fmt(memory.used))").font(.dsMetric).dsNumeric(memory.used)
+                Text("of \(fmt(memory.total)) in use").font(.dsBody).foregroundStyle(.secondary)
+                Spacer()
+                StatusPill(text: "\(sample.memoryPressure.title) pressure", color: sample.memoryStatus.color)
+            }
+            GeometryReader { box in
+                HStack(spacing: 2) {
+                    ForEach(parts, id: \.0) { part in Rectangle().fill(part.2).frame(width: max(0, (box.size.width - 6) * Double(part.1) / total)) }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            .frame(height: 14)
+            HStack(spacing: DS.Space.md) {
+                ForEach(parts, id: \.0) { part in
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 2).fill(part.2).frame(width: 9, height: 9)
+                        Text("\(part.0) \(fmt(part.1))").font(.dsCaption).foregroundStyle(.secondary).monospacedDigit()
                     }
-                    ProgressView(value: min(1, max(0, usedPct)))
-                        .tint(usedPct > 0.9 ? .red : usedPct > 0.8 ? .orange : .green)
-                } else {
-                    Text("Disk reading unavailable").font(.callout).foregroundStyle(.secondary)
+                    .help(part.0 == "Available" ? "Free, or holding copies of files that macOS drops when something needs the room" : "")
                 }
-            }
-            .padding(18)
-        }
-        .onReceive(store.$dashboardActive) { active in store.setMemoryVisible(active) }
-        .onDisappear { store.setMemoryVisible(false) }
-        .confirmationDialog("Quit \(pendingQuit?.name ?? "this group")?",
-                            isPresented: Binding(get: { pendingQuit != nil },
-                                                 set: { if !$0 { pendingQuit = nil } }),
-                            titleVisibility: .visible) {
-            Button("Quit", role: .destructive) {
-                guard let group = pendingQuit else { return }
-                pendingQuit = nil
-                quittingGroupID = group.id
-                Task {
-                    let result = await PerfActions.terminate(group: group)
-                    quittingGroupID = nil
-                    quitResult = QuitResult(title: result.ok ? "Quit result" : "Could not quit", body: result.message)
+                Spacer()
+                if sample.swapAvailable, memory.swapUsed > 0 {
+                    Text("\(fmt(memory.swapUsed)) more on disk (swap)").font(.dsCaptionEmphasis).monospacedDigit()
+                        .foregroundStyle(sample.swapLoad == .comfortable ? .secondary : sample.swapLoad.color)
                 }
-            }
-            Button("Cancel", role: .cancel) { pendingQuit = nil }
-        } message: {
-            Text("Asks the owning application to quit through macOS when available. Otherwise sends SIGTERM to the \(pendingQuit?.count ?? 0) listed processes. They may exit without saving or decline to stop. Unsaved work may be lost.")
-        }
-        .alert(item: $quitResult) { result in
-            Alert(title: Text(result.title), message: Text(result.body), dismissButton: .default(Text("OK")))
-        }
-    }
-
-    private func seg(_ w: Double, _ c: Color) -> some View {
-        Rectangle().fill(c).frame(width: max(0, w))
-    }
-    private func legend(_ c: Color, _ label: String, _ v: Int64) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 2).fill(c).frame(width: 9, height: 9)
-            Text("\(label) \(fmt(v))").font(.caption2).foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct StatCard: View {
-    let label: String, value: String, sub: String
-    let bar: Double?
-    let tint: Color
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label.uppercased()).font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary).kerning(0.6)
-            Text(value).font(.system(size: 23, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-            Text(sub).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-            if let bar {
-                ProgressView(value: min(1, max(0, bar))).tint(tint).padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(13)
-        .background(Color.primary.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .dsCard(padding: DS.Space.md)
+    }
+
+    // MARK: One project or app
+
+    private func row(_ owner: Ledger.Owner, largest: Int64) -> some View {
+        let key = "\(owner.kind)", isOpen = open.contains(key)
+        return VStack(alignment: .leading, spacing: DS.Space.sm) {
+            Button { if isOpen { open.remove(key) } else { open.insert(key) } } label: {
+                HStack(spacing: DS.Space.sm) {
+                    OwnerLine(owner: owner, largest: largest)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityHint(isOpen ? "Hides what runs in it" : "Shows what runs in it")
+            if isOpen { inside(owner).padding(.leading, 26) }
+        }
+        .padding(.vertical, DS.Space.sm - 2)
+    }
+
+    private func inside(_ owner: Ledger.Owner) -> some View {
+        let servers = ledger.ledger?.servers.filter { server in owner.processes.contains { $0.identity == server.process.identity } } ?? []
+        return VStack(alignment: .leading, spacing: DS.Space.xs) {
+            ForEach(servers) { server in
+                HStack(alignment: .firstTextBaseline, spacing: DS.Space.xs) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(server.copy ?? "Server").font(.dsBodyEmphasis)
+                        Text(server.detail(now: Date())).font(.dsCaption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let port = server.knownPorts.first, let page = URL(string: "http://localhost:\(port)") {
+                        Button("Open") { NSWorkspace.shared.open(page) }.buttonStyle(DSButtonStyle(kind: .quiet, compact: true)).help(page.absoluteString)
+                    }
+                    Button("Stop…") { stopping = server }.buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).disabled(ledger.stopping)
+                    amount(server.bytes)
+                }
+            }
+            ForEach(owner.groups(without: servers), id: \.name) { group in
+                HStack {
+                    Text(group.name).font(.dsBody).lineLimit(1)
+                    if group.count > 1 { Text("× \(group.count)").font(.dsCaption).foregroundStyle(.secondary).monospacedDigit() }
+                    Spacer()
+                    amount(group.bytes)
+                }
+            }
+        }
+    }
+
+    private func amount(_ bytes: Int64) -> some View {
+        Text(fmt(bytes)).font(.dsBody).monospacedDigit().foregroundStyle(.secondary).frame(width: 78, alignment: .trailing)
     }
 }
 
-/// Stacked area of app / wired / compressed, with swap overlaid as a dashed line.
-private struct MemoryChart: View {
-    let history: [MemorySample]
-
-    var body: some View {
-        Canvas { ctx, size in
-            guard history.count > 1, let total = history.last?.total, total > 0 else { return }
-            let span = Double(history.count - 1)
-            func x(_ i: Int) -> Double { Double(i) / span * size.width }
-            func y(_ v: Int64) -> Double { size.height - Double(v) / Double(total) * size.height }
-
-            var floor = [Int64](repeating: 0, count: history.count)
-            let bands: [(KeyPath<MemorySample, Int64>, Color)] = [
-                (\.app, .blue), (\.wired, .purple), (\.compressor, .yellow)
-            ]
-            for (key, color) in bands {
-                var p = Path()
-                p.move(to: CGPoint(x: x(0), y: y(floor[0])))
-                for i in history.indices { p.addLine(to: CGPoint(x: x(i), y: y(floor[i] + history[i][keyPath: key]))) }
-                for i in history.indices.reversed() { p.addLine(to: CGPoint(x: x(i), y: y(floor[i]))) }
-                p.closeSubpath()
-                ctx.fill(p, with: .color(color.opacity(0.72)))
-                for i in history.indices { floor[i] += history[i][keyPath: key] }
-            }
-
-            let swapMax = Double(history.map(\.swapTotal).max() ?? 1)
-            if swapMax > 0 {
-                var p = Path()
-                for i in history.indices {
-                    let yy = size.height - Double(history[i].swapUsed) / swapMax * size.height * 0.92
-                    if i == 0 { p.move(to: CGPoint(x: x(i), y: yy)) }
-                    else { p.addLine(to: CGPoint(x: x(i), y: yy)) }
-                }
-                ctx.stroke(p, with: .color(.red.opacity(0.85)),
-                           style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
-                ctx.draw(Text("swap").font(.system(size: 9)).foregroundColor(.red),
-                         at: CGPoint(x: size.width - 8, y: 12), anchor: .trailing)
-            }
-        }
+extension Ledger.Owner {
+    /// Everything but the servers, one line per program, largest first; the small rest in one.
+    func groups(without servers: [Ledger.Server], limit: Int = 6) -> [(name: String, count: Int, bytes: Int64)] {
+        let listed = Set(servers.map(\.process.identity))
+        var groups = Dictionary(grouping: processes.filter { !listed.contains($0.identity) }) { process in
+            process.agent.map { "\($0) session" } ?? (process.isTestBrowser ? "Test browser" : process.name)
+        }.map { (name: $0.key, count: $0.value.count, bytes: $0.value.reduce(0) { $0 + $1.bytes }) }
+        groups.sort { ($0.bytes, $1.name) > ($1.bytes, $0.name) }
+        guard groups.count > limit else { return groups }
+        let rest = groups[(limit - 1)...]
+        return groups[..<(limit - 1)] + [(name: "Other programs", count: rest.reduce(0) { $0 + $1.count }, bytes: rest.reduce(0) { $0 + $1.bytes })]
     }
 }

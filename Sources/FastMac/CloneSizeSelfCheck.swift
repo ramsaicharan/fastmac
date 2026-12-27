@@ -59,18 +59,17 @@ enum CloneSizeSelfCheck {
         check(CloneSize.reclaimable(allocated: allocated(smallClone), name: smallClone)
               == allocated(smallClone), "files under 4 MiB are not asked and keep allocated size")
 
-        // Folder totals: sizeOf is what a delete frees, sizesOf stays plain allocation.
+        // Folder totals: sizeOf is what a delete frees, allocatedSizeOf counts every block.
         let cloneOnly = root + "/clone-only"
         try? fm.createDirectory(atPath: cloneOnly, withIntermediateDirectories: true)
         _ = clonefile(original, cloneOnly + "/c.bin", 0)
         check(Analysis.sizeOf(cloneOnly) < full / 20, "a folder holding only a clone would free about nothing")
-        check(Analysis.sizesOf(cloneOnly).allocated == full, "its allocated size still counts every block")
         check(Analysis.allocatedSizeOf(cloneOnly) == full, "allocatedSizeOf reports the shared blocks too")
         check(Analysis.sizeOf(copy) >= full * 95 / 100 && Analysis.sizeOf(clone) < full / 20,
               "sizeOf on a single file follows its private size")
 
         let whole = Analysis.sizeOf(root)
-        let allocatedWhole = Analysis.sizesOf(root).allocated
+        let allocatedWhole = Analysis.allocatedSizeOf(root)
         // The 2 MiB files sit under the 4 MiB cutoff and keep their allocated size.
         let smalls = allocated(small) + allocated(smallClone)
         check(whole >= full * 95 / 100 + smalls && whole < full * 105 / 100 + smalls,
@@ -86,6 +85,18 @@ enum CloneSizeSelfCheck {
               "the scan labels the bytes shared with clones")
         check(node.shared <= node.size - full * 95 / 100,
               "an ordinary copy is not labelled shared")
+
+        // Extra copies: two that share their space are nothing to gain, whatever Finder shows.
+        let size = Int64(bytes.count)
+        check(Analysis.duplicates(bySize: [size: [original, clone]]).isEmpty, "copies that share their space are not offered as duplicates")
+        let second = root + "/clone copy.bin"
+        fm.createFile(atPath: second, contents: Data(bytes))
+        let real = Analysis.duplicates(bySize: [size: [second, original, clone]])
+        check(real.count == 1 && real[0].paths == [clone, original, second] && real[0].wasted >= full * 95 / 100 && real[0].wasted < full * 105 / 100,
+              "an ordinary copy is, with what it frees, and a clone beside it adds nothing")
+        try? fm.removeItem(atPath: second)
+        try? Data([1]).write(to: URL(fileURLWithPath: root + "/short.bin"))
+        check(Analysis.duplicates(bySize: [size: [copy, root + "/short.bin"]]).isEmpty, "a file that is another size by now is left out")
 
         // Delete the clone: the original is the only owner again and reports full size.
         try? fm.removeItem(atPath: clone)

@@ -3,12 +3,8 @@ import AppKit
 
 // MARK: - System Maintenance
 //
-// Everything here either (a) only reads state via framework APIs / read-only shell-outs,
-// or (b) performs a narrowly-scoped, non-root, user-reversible action that the UI gates
-// behind an explicit opt-in. Nothing in this file ever calls `sudo`, prompts for a
-// password, or uses AuthorizationServices to escalate. Actions that genuinely need admin
-// rights are represented as `AdminCommand` — a string for the user to run themselves in
-// Terminal — never executed by us.
+// Everything here either only reads, or does one small thing in this person's own account
+// after they press its button. What needs an administrator is in Privileged.swift.
 //
 // Every `Process` invocation below uses an absolute executable path and a fixed,
 // hand-written argument list. None of it is built by concatenating user input into a
@@ -165,38 +161,29 @@ enum PurgeableSpace {
 // MARK: - Safe maintenance actions
 
 struct MaintVerdict {
-    /// A short, honest statement of current state — a size when one is measurable and
-    /// meaningful, a state description otherwise. Nil means "we couldn't measure and
-    /// won't guess" and the UI should say so rather than invent a number.
-    let headline: String
-    /// True when there's something real to gain right now; the UI only shows an action
-    /// button when this is true (or the action is informational, like a status check).
-    let worthDoing: Bool
+    /// A size where one can be measured, otherwise empty.
+    var headline = ""
+    /// False when there is nothing to gain right now.
+    var worthDoing = true
 }
 
 struct MaintAction: Identifiable {
     let id: String
     let title: String
-    let explanation: String        // plain-language cost/benefit, shown always
-    let verdict: () -> MaintVerdict
-    /// nil when the action needs admin rights the app won't take — `adminCommand` then
-    /// holds the exact command line for the user to paste into Terminal themselves.
-    let perform: (() -> Shell.Result)?
-    let adminCommand: String?
+    let explanation: String
+    var verdict: () -> MaintVerdict = { MaintVerdict() }
+    let perform: () -> Shell.Result
 }
 
 enum MaintenanceService {
     // Absolute paths only. Checked for existence before every run via
     // `FileManager.isExecutableFile`, so a missing tool fails loudly, not silently.
     static let tmutilPath = "/usr/bin/tmutil"
-    static let dscacheutilPath = "/usr/bin/dscacheutil"
-    static let killallPath = "/usr/bin/killall"
     static let lsregisterPath =
         "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
     static let mdutilPath = "/usr/bin/mdutil"
     static let atsutilPath = "/usr/bin/atsutil"
     static let qlmanagePath = "/usr/bin/qlmanage"
-    static let periodicPath = "/usr/sbin/periodic"
 
     static func toolExists(_ path: String) -> Bool {
         FileManager.default.isExecutableFile(atPath: path)
@@ -233,6 +220,14 @@ enum MaintenanceService {
         return status
     }
 
+    /// Whether this disk is being indexed; nil when macOS did not say.
+    static func spotlightIsOn(_ status: String) -> Bool? {
+        let text = status.lowercased()
+        if text.hasPrefix("spotlight status unavailable") { return nil }
+        if text.contains("disabled") { return false }
+        return text.contains("indexing enabled") ? true : nil
+    }
+
     // MARK: QuickLook thumbnail cache (measurable, no admin)
 
     /// The per-user cache root macOS actually uses — inside `/var/folders/...`, not
@@ -257,9 +252,11 @@ enum MaintenanceService {
 
     // MARK: Launch Services database (no admin — it's the user's own registration DB)
 
+    /// Re-registers every app. Deliberately without `-kill`, which wipes the database
+    /// first and with it every "open with" choice the user has made.
     static func rebuildLaunchServicesDatabase() -> Shell.Result {
         let r = Shell.run(lsregisterPath,
-                           ["-kill", "-r", "-domain", "local", "-domain", "system", "-domain", "user"],
+                           ["-r", "-domain", "local", "-domain", "system", "-domain", "user"],
                            timeout: 60)
         Audit.log("launch-services-rebuilt", bytes: 0, path: lsregisterPath)
         return r
@@ -273,124 +270,24 @@ enum MaintenanceService {
         return r
     }
 
-    static var clearSystemFontCacheCommand: String { "sudo atsutil databases -remove" }
-
-    // MARK: Things that genuinely need root — command strings only, never run
-
-    static var flushDNSCacheCommand: String {
-        "sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder"
-    }
-
-    static func rebuildSpotlightIndexCommand(volume: String = "/") -> String {
-        "sudo mdutil -E \(volume)"
-    }
-
-    // MARK: periodic daily/weekly/monthly
-
-    static var periodicAvailable: Bool { toolExists(periodicPath) }
-
-    static func periodicCommand(_ which: String) -> String { "sudo periodic \(which)" }
-
-    // MARK: the assembled list the view renders
+    // MARK: the list the page shows
 
     static func actions() -> [MaintAction] {
-        var out: [MaintAction] = []
-
-        out.append(MaintAction(
-            id: "spotlight-status",
-            title: "Spotlight indexing status",
-            explanation: "Read-only check of whether Spotlight is indexing this volume. "
-                + "Rebuilding the index (below) can take hours and uses real CPU — only "
-                + "worth doing if search results are visibly wrong or stale.",
-            verdict: { MaintVerdict(headline: spotlightStatus(), worthDoing: false) },
-            perform: nil, adminCommand: nil))
-
-        out.append(MaintAction(
-            id: "spotlight-rebuild",
-            title: "Rebuild Spotlight index",
-            explanation: "Erases and rebuilds the search index for a volume. Fixes "
-                + "\"Spotlight can't find files I know exist\" — costs hours of background "
-                + "CPU and disk activity while it reindexes. Needs admin rights; FastMac "
-                + "will not run this for you.",
-            verdict: { MaintVerdict(headline: "admin command only — see below", worthDoing: false) },
-            perform: nil, adminCommand: rebuildSpotlightIndexCommand()))
-
-        out.append(MaintAction(
-            id: "dns-flush",
-            title: "Flush DNS cache",
-            explanation: "Clears cached DNS lookups. Fixes \"I updated a DNS record and "
-                + "the Mac won't see it\" or stale/broken hostnames after switching "
-                + "networks. Harmless — the cache rebuilds itself as you browse. Needs "
-                + "admin rights; FastMac will not run this for you.",
-            verdict: { MaintVerdict(headline: "admin command only — see below", worthDoing: false) },
-            perform: nil, adminCommand: flushDNSCacheCommand))
-
-        out.append(MaintAction(
-            id: "launch-services-rebuild",
-            title: "Rebuild Launch Services database",
-            explanation: "Re-scans installed apps and rebuilds the map from document "
-                + "types/URL schemes to the app that opens them. Fixes duplicate or wrong "
-                + "\"Open With\" entries and double-clicking a file launching the wrong "
-                + "app. Touches only your own registration database — no admin needed. "
-                + "Every app's Dock icon and menu may flash briefly right after.",
-            verdict: { MaintVerdict(headline: "safe to run any time", worthDoing: true) },
-            perform: { rebuildLaunchServicesDatabase() }, adminCommand: nil))
-
-        let qlSize = quickLookCacheSize()
-        out.append(MaintAction(
-            id: "quicklook-cache",
-            title: "Clear QuickLook thumbnail cache",
-            explanation: "Deletes cached preview thumbnails (Space bar quick-look, Finder "
-                + "icons). Regenerates automatically the next time you preview something — "
-                + "nothing is lost. Fixes thumbnails stuck showing an old version of a file.",
-            verdict: {
-                qlSize > 0
-                    ? MaintVerdict(headline: "\(fmt(qlSize)) cached now", worthDoing: true)
-                    : MaintVerdict(headline: "cache is empty right now — nothing to gain", worthDoing: false)
-            },
-            perform: { clearQuickLookThumbnailCache() }, adminCommand: nil))
-
-        out.append(MaintAction(
-            id: "font-cache-user",
-            title: "Clear font cache (your account)",
-            explanation: "Rebuilds the per-user font database. Fixes garbled glyphs, "
-                + "missing fonts in one app, or a font that won't uninstall cleanly. Your "
-                + "apps may need a relaunch to pick up the change. A separate, "
-                + "system-wide font cache also exists and needs admin rights to clear — "
-                + "see below; most font glitches are fixed by the per-user reset alone.",
-            verdict: { MaintVerdict(headline: "safe to run any time", worthDoing: true) },
-            perform: { clearUserFontCache() }, adminCommand: nil))
-
-        out.append(MaintAction(
-            id: "font-cache-system",
-            title: "Clear font cache (system-wide)",
-            explanation: "The system-wide counterpart to the action above. atsutil's own "
-                + "help text says this must run as root, so FastMac won't run it for you.",
-            verdict: { MaintVerdict(headline: "admin command only — see below", worthDoing: false) },
-            perform: nil, adminCommand: clearSystemFontCacheCommand))
-
-        if periodicAvailable {
-            for which in ["daily", "weekly", "monthly"] {
-                out.append(MaintAction(
-                    id: "periodic-\(which)",
-                    title: "Run \(which) maintenance script",
-                    explanation: "Classic BSD housekeeping (log rotation and cleanup). "
-                        + "Runs as root and needs admin rights; FastMac won't run it for you.",
-                    verdict: { MaintVerdict(headline: "admin command only — see below", worthDoing: false) },
-                    perform: nil, adminCommand: periodicCommand(which)))
-            }
-        } else {
-            out.append(MaintAction(
-                id: "periodic-unavailable",
-                title: "Run daily/weekly/monthly maintenance scripts",
-                explanation: "Not available on this Mac — Apple removed /usr/sbin/periodic "
-                    + "and /etc/periodic from recent macOS versions; there is nothing here "
-                    + "to run. (Verified on this machine: \(periodicPath) does not exist.)",
-                verdict: { MaintVerdict(headline: "not available on this macOS version", worthDoing: false) },
-                perform: nil, adminCommand: nil))
-        }
-
-        return out
+        [
+            MaintAction(id: "launch-services-rebuild", title: "Fix the Open With menu",
+                        explanation: "When it lists an app twice, or files open in the wrong app. Your own choices stay.",
+                        perform: rebuildLaunchServicesDatabase),
+            MaintAction(id: "quicklook-cache", title: "Refresh previews",
+                        explanation: "When a preview shows an old version of a file. macOS draws them again as needed.",
+                        verdict: {
+                            let size = quickLookCacheSize()
+                            return MaintVerdict(headline: size > 0 ? fmt(size) : "Nothing stored", worthDoing: size > 0)
+                        },
+                        perform: clearQuickLookThumbnailCache),
+            MaintAction(id: "font-cache-user", title: "Reset fonts",
+                        explanation: "When letters look garbled or a removed font stays around. Open the app again afterwards.",
+                        perform: clearUserFontCache),
+        ]
     }
 }
 

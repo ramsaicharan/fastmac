@@ -24,7 +24,7 @@ enum HealthSelfCheck {
         check("critical OS pressure raises health status", pressured.status == .critical)
         let pressureActions = HealthRecommendations.make(sample: pressured)
         check("critical pressure recommends memory inspection",
-              pressureActions.contains { $0.id == "memory-pressure" && $0.destination == .memory })
+              pressureActions.contains { $0.id == "memory-pressure" && $0.destination == .projects })
         var warning = healthy
         warning.memoryPressure = .warning
         check("warning OS pressure recommends review", warning.status == .attention)
@@ -41,7 +41,7 @@ enum HealthSelfCheck {
         check("swap at a quarter of RAM raises nothing", heavySwap(healthy) == nil && healthy.swapLoad == .comfortable)
         let busy = swapping(total: 8 * gb, swap: Int64(4.8 * Double(gb)))
         check("swap above half of RAM recommends inspecting memory",
-              busy.swapLoad == .attention && heavySwap(busy)?.destination == .memory && heavySwap(busy)?.urgency == .attention)
+              busy.swapLoad == .attention && heavySwap(busy)?.destination == .projects && heavySwap(busy)?.urgency == .attention)
         check("heavy swap alone does not claim OS pressure or change the verdict", busy.memoryStatus == .comfortable && busy.status == .comfortable)
         check("swap beyond all of RAM is urgent", swapping(total: 8 * gb, swap: 9 * gb).swapLoad == .critical
               && heavySwap(swapping(total: 8 * gb, swap: 9 * gb))?.urgency == .critical)
@@ -82,14 +82,15 @@ enum HealthSelfCheck {
         unavailable.memoryPressure = .critical
         check("actual critical pressure wins over a failed VM counter read", unavailable.status == .critical)
 
-        let inspections = HealthRecommendations.make(sample: nil)
-        check("AI storage inspection available before any scan", inspections.contains { $0.destination == .aiStorage })
-        check("startup and cache inspections available before any scan",
-              inspections.contains { $0.destination == .startup } && inspections.contains { $0.destination == .categories })
-        check("generic inspections do not claim a measured problem", inspections.allSatisfy { $0.urgency == .comfortable })
-        let queued = HealthRecommendations.make(sample: healthy, stagedCount: 3)
-        check("queued cleanup links to the review screen", queued.contains { $0.id == "cleanup-queue" && $0.destination == .cleanup })
-        check("recommendations have unique identifiers", Set(queued.map(\.id)).count == queued.count)
+        check("nothing is recommended before anything is measured", HealthRecommendations.make(sample: nil).isEmpty)
+        check("a comfortable Mac gets no recommendations", HealthRecommendations.make(sample: healthy).isEmpty)
+        var everything = pressured
+        everything.memory = busy.memory; everything.thermalState = .critical; everything.diskFree = 4 * gb
+        let all = HealthRecommendations.make(sample: everything)
+        check("each measured problem is named once", all.count == 4 && Set(all.map(\.id)).count == 4, all.map(\.id).joined(separator: ", "))
+        check("low storage leads to what can be cleaned", all.first { $0.id == "storage-headroom" }?.destination == .cleanup)
+        check("statuses rank from comfortable to critical",
+              [HealthStatus.comfortable, .unknown, .attention, .critical].map(\.priority) == [0, 1, 2, 3])
         check("monitor interval leaves idle headroom", HealthMonitor.interval == 15 && HealthMonitor.tolerance >= 3)
 
         // A single fixed-cost live sample exercises actual OS counters; unavailable
@@ -100,6 +101,14 @@ enum HealthSelfCheck {
         check("cheap probe returns a recent timestamp", abs(live.sampledAt.timeIntervalSinceNow) < 5)
         check("cheap probe uses nonnegative memory and disk counters",
               live.memory.total >= 0 && live.memory.swapUsed >= 0 && live.diskFree >= 0 && live.diskTotal >= 0)
+        // As read on a Mac with 8 GB, in hundredths. macOS counts 746 of the 800: the rest it set aside at startup.
+        let small = MemorySample(total: 800, app: 339, wired: 149, compressor: 251, free: 7, fileBacked: 136)
+        check("cached files are available, not in use", small.apps == 203 && small.available == 143 && small.used == 657, "\(small.used)")
+        check("what macOS sets aside counts as its own", small.system == 203, "\(small.system)")
+        for (name, one) in [("made-up", small), ("live", live.memory)] where one.wired > 0 {
+            check("the parts of the \(name) memory bar add up to all of it", one.apps + one.system + one.compressor + one.available == one.total,
+                  "\(fmt(one.used)) in use of \(fmt(one.total))")
+        }
         check("cheap probe finishes within a generous idle budget", milliseconds < 200,
               String(format: "%.2f ms", milliseconds))
         lines.append(contentsOf: MainActor.assumeIsolated { monitorChecks() })

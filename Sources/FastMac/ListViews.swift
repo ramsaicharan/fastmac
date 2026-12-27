@@ -1,268 +1,163 @@
 import SwiftUI
 
-// MARK: - Folders
+// MARK: - One thing on disk
 
-struct FoldersView: View {
-    @EnvironmentObject var store: AppStore
+/// Something that can be ticked, opened and deleted.
+struct SpaceItem: Identifiable {
+    let path: String
+    let name: String
+    let size: Int64
+    /// The mapped folder; nil for a file.
+    var node: FSNode?
+    var note = ""
+    var id: String { path }
 
-    var body: some View {
-        let kids = store.current?.children ?? []
-        let maxSize = kids.first?.size ?? 1
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(kids) { k in
-                    FolderRow(node: k, maxSize: maxSize,
-                              parentSize: store.current?.size ?? 1)
-                }
-            }
-            .padding(.vertical, 6)
+    init(_ node: FSNode) { path = node.path; name = node.name; size = node.size; self.node = node }
+    init(_ file: BigFile, note: String) { path = file.path; name = file.name; size = file.size; self.note = note }
+
+    static func age(_ days: Int) -> String {
+        switch days {
+        case ..<1: "changed today"
+        case ..<31: "changed \(days) day\(days == 1 ? "" : "s") ago"
+        case ..<365: "changed \(days / 30) month\(days / 30 == 1 ? "" : "s") ago"
+        default: "changed \(days / 365) year\(days / 365 == 1 ? "" : "s") ago"
         }
     }
 }
 
-struct FolderRow: View {
-    let node: FSNode
-    let maxSize: Int64
-    let parentSize: Int64
+struct SpaceRow: View {
+    let item: SpaceItem
+    let largest: Int64
+    /// The size of the folder it is in, to show its share.
+    var whole: Int64?
     @EnvironmentObject var store: AppStore
     @State private var hovering = false
 
     var body: some View {
-        let picked = store.isPicked(node.path)
-        HStack(spacing: 10) {
-            Toggle("", isOn: Binding(get: { picked },
-                                     set: { _ in store.togglePick(node) }))
+        let picked = store.isPicked(item.path), opens = !(item.node?.children.isEmpty ?? true)
+        HStack(spacing: DS.Space.xs) {
+            Toggle("Select \(item.name)", isOn: Binding(get: { picked }, set: { _ in store.togglePick(path: item.path, size: item.size) }))
                 .labelsHidden().toggleStyle(.checkbox)
-            Image(systemName: node.isDir ? "folder.fill" : "doc")
-                .foregroundStyle(node.isDir ? Color.accentColor : .secondary)
-                .font(.system(size: 11))
-                .frame(width: 14)
-            Text(node.name).lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 8)
-            Text(String(format: "%.1f%%", Double(node.size) / Double(max(parentSize, 1)) * 100))
-                .font(.caption).foregroundStyle(.tertiary)
-                .frame(width: 48, alignment: .trailing)
-            Text(fmt(node.size)).font(.system(.body, design: .rounded))
-                .monospacedDigit().frame(width: 82, alignment: .trailing)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 5)
-        .background(alignment: .leading) {
-            GeometryReader { g in
-                Rectangle().fill(Color.accentColor.opacity(picked ? 0.22 : 0.12))
-                    .frame(width: g.size.width * Double(node.size) / Double(max(maxSize, 1)))
+            Image(systemName: item.node == nil ? "doc.fill" : "folder.fill")
+                .foregroundStyle(item.node == nil ? Color.secondary : DS.Palette.accent).frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.name).font(.dsBody).lineLimit(1).truncationMode(.middle)
+                if !item.note.isEmpty { Text(item.note).font(.dsCaption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
             }
+            Spacer(minLength: DS.Space.xs)
+            HStack(spacing: 2) {
+                Button(action: reveal) { Image(systemName: "magnifyingglass") }.help("Show in Finder")
+                Button(action: delete) { Image(systemName: "trash") }.help("Delete…")
+            }
+            .buttonStyle(DSIconButtonStyle()).opacity(hovering ? 1 : 0).accessibilityHidden(true)
+            if let whole, whole > 0 {
+                Text(String(format: "%.0f%%", Double(item.size) / Double(whole) * 100))
+                    .font(.dsCaption).foregroundStyle(.secondary).monospacedDigit().frame(width: 38, alignment: .trailing)
+            }
+            Text(fmt(item.size)).font(.dsBodyEmphasis).monospacedDigit().frame(width: 82, alignment: .trailing)
+            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary).opacity(opens ? 1 : 0)
         }
-        .background(hovering ? Color.primary.opacity(0.06) : .clear)
+        .padding(.horizontal, DS.Space.sm).frame(minHeight: item.note.isEmpty ? 32 : 42)
+        .background(alignment: .leading) {
+            GeometryReader { box in
+                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(DS.Palette.accent.opacity(picked ? 0.20 : 0.09))
+                    .frame(width: max(2, box.size.width * Double(item.size) / Double(max(largest, 1))))
+            }
+            .padding(.vertical, 1)
+        }
+        .background(hovering ? DS.Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture {
-            store.selected = node
-            if node.isDir && !node.children.isEmpty { store.open(node) }
+            if opens, let node = item.node { store.open(node) } else { store.togglePick(path: item.path, size: item.size) }
         }
         .contextMenu {
-            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([node.url]) }
-            Button(picked ? "Deselect" : "Select") { store.togglePick(node) }
+            Button("Show in Finder", action: reveal)
+            Button(picked ? "Deselect" : "Select") { store.togglePick(path: item.path, size: item.size) }
+            if let node = item.node { Button("Measure again") { store.refresh(node) } }
             Divider()
-            Button("Add to cleanup queue") {
-                store.stage([node.path], sizes: [node.path: node.size], reason: "selected")
-            }
-            if node.isDir {
-                Divider()
-                Button("Re-measure this folder") { store.refresh(node) }
-            }
+            Button("Delete…", action: delete)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(named: "Show in Finder", reveal)
+        .accessibilityAction(named: "Delete", delete)
     }
+
+    private func reveal() { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)]) }
+    private func delete() { store.askToDelete([item.path]) }
 }
 
-// MARK: - Top sizes
+// MARK: - Folders
 
-struct TopSizesView: View {
+/// What the open folder holds: its folders and its large files, largest first.
+struct FoldersView: View {
     @EnvironmentObject var store: AppStore
 
-    private var rows: [FSNode] {
-        guard let cur = store.current else { return [] }
-        var all: [FSNode] = []
-        cur.walkTop(limit: 4000, into: &all)
-        return Array(all.sorted { $0.size > $1.size }.prefix(300))
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("The 300 largest mapped folders anywhere under \(store.current?.name ?? ""). Files are included in each folder total.")
-                .font(.caption).foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 6)
-            Table(rows) {
-                TableColumn("") { n in
-                    Toggle("", isOn: Binding(get: { store.isPicked(n.path) },
-                                             set: { _ in store.togglePick(n) }))
-                        .labelsHidden().toggleStyle(.checkbox)
-                }.width(24)
-                TableColumn("Name") { n in Text(n.name).lineLimit(1) }
-                TableColumn("Path") { n in
-                    Text(n.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                        .font(.caption.monospaced()).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.head)
-                }
-                TableColumn("Files") { n in
-                    Text(n.isDir ? fmtCount(n.files) : "—")
-                        .monospacedDigit().foregroundStyle(.secondary)
-                }.width(64)
-                TableColumn("Size") { n in
-                    Text(fmt(n.size)).monospacedDigit()
-                }.width(84)
-            }
-        }
-    }
-}
-
-extension FSNode {
-    /// Flatten descendants, capped so a huge tree cannot stall the table.
-    func walkTop(limit: Int, into out: inout [FSNode]) {
-        var pending = Array(children.reversed())
-        while let c = pending.popLast() {
-            out.append(c)
-            if out.count >= limit { return }
-            if c.isDir { pending.append(contentsOf: c.children.reversed()) }
-        }
-    }
-}
-
-// MARK: - Age map
-
-struct AgeMapView: View {
-    @EnvironmentObject var store: AppStore
-
-    private var buckets: [(AgeBucket, Int64, Int)] {
-        var b: [AgeBucket: (Int64, Int)] = [:]
-        for f in store.result?.bigFiles ?? [] {
-            let k = AgeBucket.of(ageDays: f.ageDays)
-            var e = b[k] ?? (0, 0); e.0 += f.size; e.1 += 1; b[k] = e
-        }
-        return AgeBucket.allCases.map { ($0, b[$0]?.0 ?? 0, b[$0]?.1 ?? 0) }
-    }
-    private var untouched: [BigFile] {
-        (store.result?.bigFiles ?? [])
-            .filter { $0.ageDays > 365 && $0.size >= 100 << 20 }
-    }
-
-    private func tint(_ b: AgeBucket) -> Color {
-        switch b {
-        case .week: .green; case .month: Color(red: 0.34, green: 0.77, blue: 0.39)
-        case .quarter: Color(red: 0.61, green: 0.77, blue: 0.24)
-        case .halfYear: .yellow; case .year: .orange
-        case .twoYears: Color(red: 0.94, green: 0.53, blue: 0.24); case .ancient: .red
-        }
-    }
-
-    var body: some View {
-        let total = max(buckets.reduce(Int64(0)) { $0 + $1.1 }, 1)
+        let items = self.items, whole = store.current?.size ?? 0
+        let rest = whole - items.reduce(0) { $0 + $1.size }
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Every file 50 MB or larger, placed on a timeline by when it was last modified.")
-                    .font(.caption).foregroundStyle(.secondary)
-
-                GeometryReader { g in
-                    HStack(spacing: 0) {
-                        ForEach(buckets, id: \.0) { b, bytes, count in
-                            if bytes > 0 {
-                                Rectangle().fill(tint(b))
-                                    .frame(width: g.size.width * Double(bytes) / Double(total))
-                                    .help("\(b.label): \(fmt(bytes)) across \(count) files")
-                            }
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-                .frame(height: 28)
-
-                FlowRow(buckets: buckets, tint: tint)
-
-                if untouched.isEmpty {
-                    Text("Nothing large has gone untouched for a year.")
-                        .foregroundStyle(.secondary).padding(.top, 20)
-                } else {
+            LazyVStack(spacing: 1) {
+                ForEach(items) { SpaceRow(item: $0, largest: items[0].size, whole: whole) }
+                if rest >= 1 << 20 {
                     HStack {
-                        Text("Big & Untouched — 100 MB+, not modified in over a year")
-                            .font(.headline)
+                        Text("Smaller files in this folder").foregroundStyle(.secondary)
                         Spacer()
-                        Button("Stage all \(untouched.count) — \(fmt(untouched.reduce(0) { $0 + $1.size }))") {
-                            store.stage(untouched.map(\.path),
-                                        sizes: Dictionary(uniqueKeysWithValues:
-                                            untouched.map { ($0.path, $0.size) }),
-                                        reason: "big & untouched")
-                        }
+                        Text(fmt(rest)).monospacedDigit()
                     }
-                    .padding(.top, 10)
-
-                    ForEach(untouched.prefix(200)) { f in
-                        HStack(spacing: 10) {
-                            Toggle("", isOn: Binding(
-                                get: { store.isPicked(f.path) },
-                                set: { _ in store.togglePick(path: f.path, size: f.size) }))
-                                .labelsHidden().toggleStyle(.checkbox)
-                            Text(f.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                                .font(.caption.monospaced()).lineLimit(1).truncationMode(.head)
-                            Spacer()
-                            Text(String(format: "%.1fy", Double(f.ageDays) / 365))
-                                .font(.caption).monospacedDigit()
-                                .foregroundStyle(f.ageDays > 730 ? .red : .orange)
-                            Text(fmt(f.size)).monospacedDigit().frame(width: 78, alignment: .trailing)
-                        }
-                        .padding(.vertical, 3)
-                        Divider()
-                    }
+                    .font(.dsBody).padding(.horizontal, DS.Space.sm).padding(.trailing, DS.Space.md).frame(height: 32)
                 }
             }
-            .padding(16)
+            .padding(DS.Space.sm)
         }
+    }
+
+    private var items: [SpaceItem] {
+        guard let folder = store.current else { return [] }
+        let inside = folder.path == "/" ? "/" : folder.path + "/"
+        let files = (store.result?.bigFiles ?? []).filter { $0.path.hasPrefix(inside) && !$0.path.dropFirst(inside.count).contains("/") }
+        return (folder.children.map { SpaceItem($0) } + files.map { SpaceItem($0, note: "") }).sorted { $0.size > $1.size }
     }
 }
 
-private struct FlowRow: View {
-    let buckets: [(AgeBucket, Int64, Int)]
-    let tint: (AgeBucket) -> Color
-    var body: some View {
-        HStack(spacing: 16) {
-            ForEach(buckets, id: \.0) { b, bytes, count in
-                HStack(spacing: 5) {
-                    RoundedRectangle(cornerRadius: 2).fill(tint(b)).frame(width: 9, height: 9)
-                    Text("\(b.label) — \(fmt(bytes)) (\(count))")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-}
+// MARK: - Largest files
 
-// MARK: - Quick wins
-
-struct QuickWinsView: View {
+/// Every large file under the open folder, and with one switch only the forgotten ones.
+struct LargestView: View {
     @EnvironmentObject var store: AppStore
+    @State private var onlyOld = false
+    private static let shown = 400
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Totalled the moment the scan landed. **safe** regenerates on its own; **review** holds real data.")
-                .font(.caption).foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
-            if store.analysing {
-                ProgressView().padding(30)
-            } else if store.quickWins.isEmpty {
-                Text("No large quick-win folders were found in this scan.")
-                    .foregroundStyle(.secondary).padding(30)
+        let files = self.files
+        VStack(spacing: 0) {
+            HStack {
+                Text(files.isEmpty ? "Files over 50 MB" : "\(fmtCount(files.count)) file\(files.count == 1 ? "" : "s") over 50 MB, \(fmt(files.reduce(0) { $0 + $1.size }))\(files.count > Self.shown ? ". Showing the largest \(Self.shown)" : "")")
+                    .font(.dsCaption).foregroundStyle(.secondary).monospacedDigit()
+                Spacer()
+                Toggle("Unchanged for a year", isOn: $onlyOld).toggleStyle(.switch).controlSize(.small).font(.dsCaption)
             }
-            Table(store.quickWins) {
-                TableColumn("Category") { w in Text(w.label) }
-                TableColumn("Risk") { w in
-                    RiskBadge(risk: w.tier == "safe" ? .safe : .caution,
-                              note: w.tier == "safe" ? .regenerableCache : .trash)
-                }.width(92)
-                TableColumn("Size") { w in Text(fmt(w.size)).monospacedDigit() }.width(90)
-                TableColumn("") { w in
-                    Button("Stage") {
-                        store.stage(w.paths, reason: "quick win: \(w.label)")
-                    }.buttonStyle(.bordered).controlSize(.small)
-                }.width(70)
+            .padding(.horizontal, DS.Space.lg).padding(.top, DS.Space.sm)
+            if files.isEmpty {
+                Text(onlyOld ? "Every large file here changed within the last year." : "No file here is over 50 MB.")
+                    .font(.dsBody).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        ForEach(files.prefix(Self.shown)) { file in
+                            SpaceRow(item: SpaceItem(file, note: "\(DeleteSheet.folder(of: file.path)), \(SpaceItem.age(file.ageDays))"), largest: files[0].size)
+                        }
+                    }
+                    .padding(DS.Space.sm)
+                }
             }
         }
+    }
+
+    private var files: [BigFile] {
+        guard let folder = store.current?.path else { return [] }
+        let inside = folder == "/" ? "/" : folder + "/"
+        return (store.result?.bigFiles ?? []).filter { $0.path.hasPrefix(inside) && (!onlyOld || $0.ageDays > 365) }
     }
 }
 
@@ -270,177 +165,157 @@ struct QuickWinsView: View {
 
 struct DuplicatesView: View {
     @EnvironmentObject var store: AppStore
+    /// Drawings are made without a scroll view, which the renderer cannot show.
+    var scrolls = true
+    private static let shown = 250
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if store.duplicates.isEmpty {
-                VStack(spacing: 14) {
-                    Text("Matched byte for byte: same size, same 64 KB head, same full digest.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if store.analysing {
-                        ProgressView("Hashing candidates…")
-                    } else {
-                        Button("Find duplicates") { store.findDuplicates() }
-                            .buttonStyle(.borderedProminent)
-                        Text("\(fmtCount(store.result?.bySize.count ?? 0)) size-groups to check")
-                            .font(.caption2).foregroundStyle(.tertiary)
-                    }
+        if store.duplicates.isEmpty {
+            VStack(spacing: DS.Space.sm) {
+                if let work = store.analysing, work == .copies {
+                    ProgressView()
+                    Text(work.title).font(.dsBody).foregroundStyle(.secondary)
+                } else {
+                    Text(store.searchedDuplicates ? "No extra copies here" : "Find files that are stored twice").font(.dsHeadline)
+                    Text("Only files with exactly the same contents count. Copies inside your projects always stay.").font(.dsBody).foregroundStyle(.secondary)
+                    Button(store.searchedDuplicates ? "Look again" : "Find duplicates") { store.findDuplicates() }.buttonStyle(DSButtonStyle(kind: .primary)).disabled(store.analysing != nil)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                let waste = store.duplicates.reduce(Int64(0)) { $0 + $1.wasted }
-                HStack {
-                    Text("\(fmt(waste)) reclaimable across \(store.duplicates.count) groups")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Stage every extra copy") {
-                        let extras = store.duplicates.flatMap { Array($0.paths.dropFirst()) }
-                        var sizes: [String: Int64] = [:]
-                        for g in store.duplicates { for p in g.paths.dropFirst() { sizes[p] = g.allocatedSize } }
-                        store.stage(extras, sizes: sizes, reason: "duplicate")
-                    }
-                }
-                .padding(.horizontal, 14).padding(.vertical, 9)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(store.duplicates.prefix(250)) { g in
-                            DupeGroupRow(group: g)
-                        }
-                    }.padding(.horizontal, 14).padding(.bottom, 14)
-                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 0) {
+                summary
+                if scrolls { ScrollView { list } } else { list }
             }
         }
     }
-}
 
-private struct DupeGroupRow: View {
-    let group: DupeGroup
-    @EnvironmentObject var store: AppStore
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+    /// Everything that is counted, and everything the button deletes, is on the page.
+    private var groups: ArraySlice<DupeGroup> { store.duplicates.prefix(Self.shown) }
+
+    private var summary: some View {
+        let bytes = groups.reduce(0) { $0 + $1.wasted }
+        return HStack {
+            Text("\(fmt(bytes)) in extra copies").font(.dsBodyEmphasis).monospacedDigit()
+            if store.duplicates.count > Self.shown { Text("Showing the largest \(Self.shown) of \(fmtCount(store.duplicates.count))").font(.dsCaption).foregroundStyle(.secondary) }
+            Spacer()
+            Button("Delete every extra copy…") { delete(Array(groups)) }.buttonStyle(DSButtonStyle(kind: .secondary, compact: true)).disabled(bytes == 0)
+        }
+        .padding(.horizontal, DS.Space.lg).padding(.top, DS.Space.sm)
+    }
+
+    private var list: some View {
+        LazyVStack(spacing: DS.Space.xs) { ForEach(groups) { group($0) } }.padding(DS.Space.md)
+    }
+
+    private func group(_ group: DupeGroup) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.xxs) {
             HStack {
-                Text("\(group.paths.count) copies × \(fmt(group.size))")
-                    .font(.caption.weight(.medium))
+                Text("\(group.paths.count) copies of \(fmt(group.size))").font(.dsBodyEmphasis).monospacedDigit()
                 Spacer()
-                        Text("\(fmt(group.wasted)) reclaimable").font(.caption).foregroundStyle(.orange)
+                Button("Delete extras…") { delete([group]) }.buttonStyle(DSButtonStyle(kind: .quiet, compact: true)).disabled(group.extras.isEmpty)
             }
-            ForEach(Array(group.paths.enumerated()), id: \.offset) { i, p in
-                HStack(spacing: 8) {
-                    Text(p.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                        .font(.caption2.monospaced()).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.head)
-                    Spacer()
-                    if i == 0 {
-                        Text("keep").font(.caption2).foregroundStyle(.green)
-                    } else {
-                        Button("Stage") { store.stage([p], sizes: [p: group.allocatedSize], reason: "duplicate") }
-                            .buttonStyle(.borderless).font(.caption2)
-                    }
+            ForEach(group.paths, id: \.self) { path in
+                let stays = group.stays.contains(path)
+                HStack(spacing: DS.Space.xs) {
+                    Button { store.setStays(path, !stays, in: group) } label: { TickMark(ticked: !stays) }
+                        .buttonStyle(.plain).disabled(!group.canGo(path)).help(group.canGo(path) ? "Ticked copies are extra" : "One copy always stays")
+                        .accessibilityLabel("Delete the copy at \(path)").accessibilityValue(stays ? "not selected" : "selected")
+                    Text(path.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(.dsCaption).lineLimit(1).truncationMode(.middle).help(path)
+                    Spacer(minLength: DS.Space.xs)
+                    Text(stays ? "Stays" : "Extra").font(.dsCaptionEmphasis).foregroundStyle(stays ? DS.Palette.good : .secondary)
+                    Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) } label: { Image(systemName: "magnifyingglass") }
+                        .buttonStyle(DSIconButtonStyle()).help("Show in Finder").accessibilityLabel("Show in Finder")
                 }
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .dsCard(padding: DS.Space.sm)
+    }
+
+    private func delete(_ groups: [DupeGroup]) {
+        var copies: [String: String] = [:]
+        for group in groups {
+            // Compared with a copy that is really still there; without one, nothing goes.
+            guard let kept = group.paths.first(where: { group.stays.contains($0) && isStillThere($0, size: group.size) }) else { continue }
+            for path in group.extras { copies[path] = kept }
+        }
+        store.askToDelete(copies.keys.sorted(), copies: copies)
+    }
+
+    private func isStillThere(_ path: String, size: Int64) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG && Int64(st.st_size) == size
     }
 }
 
-// MARK: - Applications
+// MARK: - Apps
 
 struct AppsView: View {
     @EnvironmentObject var store: AppStore
-    @State private var confirming: AppFootprint?
     var automaticallyLoads = true
+    @State private var stillOpen: AppFootprint?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Measured footprint: the app bundle plus matching data in known Library locations. Some app data may be shared or stored elsewhere.")
-                .font(.caption).foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
-            if store.analysing {
-                ProgressView("Mapping application footprints…").padding(30)
-            } else if store.apps.isEmpty {
-                Text("No application footprints were found in the analyzed locations.")
-                    .foregroundStyle(.secondary).padding(30)
+        VStack(spacing: 0) {
+            if store.apps.isEmpty {
+                VStack(spacing: DS.Space.sm) {
+                    if store.analysing == .apps { ProgressView() }
+                    Text(store.appsLoaded ? "No apps found" : store.progress.running || store.analysing == .copies ? "Your apps are measured once this is done." : AppStore.Work.apps.title).font(.dsBody).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Table(store.apps) {
-                    TableColumn("Application") { a in
-                        HStack(spacing: 6) {
-                            Text(a.name).lineLimit(1)
-                            if a.isElectron {
-                                Text("electron").font(.caption2)
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(Color.purple.opacity(0.18))
-                                    .foregroundStyle(.purple).clipShape(Capsule())
-                                    .help("Bundles its own copy of Chromium")
-                            }
-                        }
-                    }
-                    TableColumn("Bundle") { a in
-                        Text(fmt(a.bundleSize)).monospacedDigit().foregroundStyle(.secondary)
-                    }.width(78)
-                    TableColumn("Related data") { a in
-                        Text(a.leftoverSize > 0 ? fmt(a.leftoverSize) : "—")
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    }.width(78)
-                    TableColumn("Total") { a in Text(fmt(a.total)).monospacedDigit() }.width(80)
-                    TableColumn("Last used") { a in
-                        if let d = a.daysSinceUse {
-                            Text("\(d)d ago").font(.caption).monospacedDigit()
-                                .foregroundStyle(d > 120 ? .orange : .secondary)
-                        } else {
-                            Text("unknown").font(.caption).foregroundStyle(.secondary)
-                                .help("Spotlight has no last-used date for this app.")
-                        }
-                    }.width(78)
-                    TableColumn("") { a in
-                        Button("Uninstall") { confirming = a }
-                            .buttonStyle(.bordered).controlSize(.small)
-                    }.width(86)
+                    TableColumn("App") { Text($0.name).lineLimit(1) }
+                    TableColumn("App size") { app in Text(fmt(app.bundleSize)).monospacedDigit().foregroundStyle(.secondary) }.width(80)
+                    TableColumn("Its data") { app in
+                        Text(app.leftoverSize > 0 ? fmt(app.leftoverSize) : "–").monospacedDigit().foregroundStyle(.secondary)
+                            .help(app.leftovers.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }.joined(separator: "\n"))
+                    }.width(80)
+                    TableColumn("Total") { app in Text(fmt(app.total)).monospacedDigit() }.width(80)
+                    TableColumn("Last opened") { app in
+                        Text(app.daysSinceUse.map { $0 == 0 ? "today" : "\($0) day\($0 == 1 ? "" : "s") ago" } ?? "unknown").foregroundStyle(.secondary).monospacedDigit()
+                    }.width(96)
+                    TableColumn("") { app in Button("Remove…") { remove(app) }.controlSize(.small) }.width(82)
                 }
             }
-            if !store.orphans.isEmpty {
-                Divider()
-                Text("Possible leftover app data")
-                    .font(.headline).padding(.horizontal, 14).padding(.top, 10)
-                Text("No matching app was found in the analyzed locations. Review this data before staging it.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .padding(.horizontal, 14).padding(.bottom, 6)
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(store.orphans) { o in
-                            HStack {
-                                Text(o.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                                    .font(.caption.monospaced()).lineLimit(1).truncationMode(.head)
-                                Spacer()
-                                Text(fmt(o.size)).monospacedDigit()
-                                Button("Stage") {
-                                    store.stage([o.path], sizes: [o.path: o.size], reason: "possible leftover app data")
-                                }.buttonStyle(.bordered).controlSize(.small)
-                            }
-                            .padding(.horizontal, 14).padding(.vertical, 4)
+            if !store.orphans.isEmpty { leftovers }
+        }
+        .onAppear { if automaticallyLoads { store.loadApps() } }
+        .onChange(of: store.canLoadApps) { _, can in if automaticallyLoads && can { store.loadApps() } }
+        .alert("Quit \(stillOpen?.name ?? "the app") first", isPresented: Binding(get: { stillOpen != nil }, set: { if !$0 { stillOpen = nil } })) {
+            Button("OK") { stillOpen = nil }
+        } message: { Text("It is open, and removing it now could damage what it is working on.") }
+    }
+
+    private func remove(_ app: AppFootprint) {
+        let isOpen = NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL.path == app.path }
+        if isOpen { stillOpen = app; return }
+        store.askToDelete([app.path] + app.leftovers, trashOnly: "The data was matched by name, so an app goes to the Trash, where you can still put it back.")
+    }
+
+    private var leftovers: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xxs) {
+            Divider()
+            HStack(spacing: DS.Space.xs) {
+                Text("Data without an app").font(.dsHeadline)
+                InfoButton("No app on this Mac matches these folders by name. A command-line tool or another app may still use them, so look before you delete.")
+            }
+            .padding(.top, DS.Space.xs)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(store.orphans) { data in
+                        HStack(spacing: DS.Space.xs) {
+                            Text(data.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")).lineLimit(1).truncationMode(.middle).help(data.path)
+                            Spacer(minLength: DS.Space.xs)
+                            Text(fmt(data.size)).monospacedDigit()
+                            Button("Delete…") { store.askToDelete([data.path], trashOnly: "It was matched by name only, so it goes to the Trash, where you can still put it back.") }.buttonStyle(DSButtonStyle(kind: .quiet, compact: true))
                         }
+                        .font(.dsBody).padding(.vertical, 2)
                     }
-                }.frame(maxHeight: 190)
-            }
-        }
-        .onAppear { if automaticallyLoads { store.ensureAppsLoaded() } }
-        .onChange(of: store.analysing) { _, running in
-            if automaticallyLoads && !running { store.ensureAppsLoaded() }
-        }
-        .alert("Uninstall \(confirming?.name ?? "")?", isPresented: .constant(confirming != nil)) {
-            Button("Cancel", role: .cancel) { confirming = nil }
-            Button("Stage app and related data") {
-                if let a = confirming {
-                    store.stage([a.path] + a.leftovers, sizes: [a.path: a.bundleSize],
-                                reason: "uninstall \(a.name)")
                 }
-                confirming = nil
             }
-        } message: {
-            if let a = confirming {
-                Text("Stages the bundle plus \(a.leftovers.count) Library items — \(fmt(a.total)) total.\n\nNothing is removed until you empty the cleanup queue.")
-            }
+            .frame(maxHeight: 170)
         }
+        .padding(.horizontal, DS.Space.lg).padding(.bottom, DS.Space.sm)
     }
 }

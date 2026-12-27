@@ -1,12 +1,12 @@
 import Foundation
 
 enum ActivitySystemMetric: String, CaseIterable, Identifiable {
-    case pressure = "Memory pressure", cpu = "Whole-machine CPU", memory = "Occupied memory"
-    case swap = "Swap space used", compressed = "Compressed RAM"
-    case swapIn = "Swap in", swapOut = "Swap out", diskFree = "Free storage"
-    case diskRead = "Disk read", diskWrite = "Disk write"
-    case download = "Network download", upload = "Network upload"
-    case gpu = "GPU", battery = "Battery", thermal = "Thermal state"
+    case pressure = "Memory pressure", cpu = "CPU", memory = "Memory in use"
+    case swap = "Swap", compressed = "Compressed memory"
+    case swapIn = "Swap in", swapOut = "Swap out", diskFree = "Free space"
+    case diskRead = "Read from disk", diskWrite = "Written to disk"
+    case download = "Download", upload = "Upload"
+    case gpu = "Graphics", battery = "Battery", thermal = "Heat"
     var id: String { rawValue }
     var unit: String {
         switch self {
@@ -21,18 +21,18 @@ enum ActivitySystemMetric: String, CaseIterable, Identifiable {
     }
     var explanation: String {
         switch self {
-        case .pressure: "0 normal · 1 elevated · 2 critical. macOS pressure is more useful than occupied RAM alone. Unknown readings are gaps."
-        case .thermal: "0 normal · 1 warm · 2 serious · 3 critical. Thermal state is the macOS signal, not a temperature measurement."
-        case .swap: "Space occupied by swapped memory can remain high after pressure eases. Check swap-in and swap-out rates for current activity."
-        case .swapIn, .swapOut: "VM page-counter deltas in bytes per second, before on-disk compression. Recording starts with this version; gaps need a fresh baseline."
-        case .compressed: "Physical RAM occupied by the memory compressor. Recording starts with this version."
-        case .memory: "Occupied VM pages include file-backed caches. This estimate differs from Activity Monitor’s Memory Used and is not memory pressure."
-        case .diskRead, .diskWrite: "Totals for readable user-owned processes with stable identities; exited and inaccessible processes are excluded."
-        case .download, .upload: "Traffic across the monitored physical network interface; no attribution to individual apps."
-        case .gpu: "GPU utilization when the driver exposes a supported counter. Missing readings are gaps."
-        case .cpu: "Whole-machine CPU: 100% means all logical cores are busy."
-        case .battery: "Battery charge percentage while available."
-        case .diskFree: "Free disk space available for apps, documents, and swap."
+        case .pressure: "How short of memory macOS says it is: 0 normal, 1 elevated, 2 critical."
+        case .thermal: "How hot macOS says it is: 0 normal, 1 warm, 2 serious, 3 critical."
+        case .swap: "Memory moved to the disk. It takes up free space, and can stay there after the busy moment has passed."
+        case .swapIn, .swapOut: "Memory moving between RAM and the disk right then. This is what makes a Mac feel slow."
+        case .compressed: "Memory macOS squeezed to make room."
+        case .memory: "What apps and macOS hold. Readings from before version 3 also count files macOS keeps ready."
+        case .diskRead, .diskWrite: "Reading and writing by your own programs."
+        case .download, .upload: "Network traffic of the whole Mac."
+        case .gpu: "How busy the graphics chip was."
+        case .cpu: "100% means every core was fully busy."
+        case .battery: "Charge left."
+        case .diskFree: "Free space on the startup disk."
         }
     }
     func value(_ sample: ActivitySnapshot) -> Double? {

@@ -1,62 +1,24 @@
 import Foundation
-import Darwin
 
-enum InsightsSelfCheck {
-    static func sample(at: Date, session: String = "fixture", cpu: Double? = 20, rss: Int64? = 1_073_741_824) -> ActivitySnapshot {
-        .init(sampledAt: at, sessionID: session, cpuPercent: cpu, memoryUsed: 12 * 1_073_741_824,
-              memoryTotal: 16 * 1_073_741_824, swapUsed: 4 * 1_073_741_824,
-              memoryPressure: "normal", diskFree: 100 * 1_073_741_824, diskTotal: 500 * 1_073_741_824,
-              diskReadRate: nil, diskWriteRate: nil, networkDownloadRate: nil, networkUploadRate: nil,
-              networkScope: "fixture", batteryPercent: nil, gpuPercent: nil, thermalState: "Nominal",
-              readableProcesses: 5, listedProcesses: 10,
-              apps: [.init(id: "fixture.app", name: "Fixture App", cpuPercent: 25, rss: rss, processCount: 2)])
-    }
-    static func health(at: Date) -> HealthSample {
-        .init(memory: MemorySample(total: 16 * 1_073_741_824, app: 14 * 1_073_741_824, swapUsed: 8 * 1_073_741_824),
-              memoryPressure: .normal, diskFree: 100 * 1_073_741_824, diskTotal: 500 * 1_073_741_824,
-              thermalState: .nominal, sampledAt: at)
-    }
+/// What a process is, the Command-K search, loaded models and the startup baseline.
+enum DetailsSelfCheck {
     static func run() -> [String] {
         var lines: [String] = []
         func check(_ title: String, _ value: Bool) { lines.append("\(value ? "PASS" : "FAIL")  " + title) }
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let good = health(at: now)
-        let current = sample(at: now)
-        check("normal OS pressure stays comfortable despite high occupancy and swap", good.memoryStatus == .comfortable)
-        check("healthy measurements do not invent a problem", InsightEngine.evaluate(health: good, samples: [current], now: now).findings.isEmpty)
-        let stale = InsightEngine.evaluate(health: health(at: now.addingTimeInterval(-100)), samples: [sample(at: now.addingTimeInterval(-100))], now: now)
-        check("stale health and activity yield an explicit coverage finding", stale.findings.map(\.id) == ["coverage"])
-        var stressed = good; stressed.memoryPressure = .warning; stressed.diskFree = 1_073_741_824
-        let ranked = InsightEngine.evaluate(health: stressed, samples: [current], now: now)
-        check("critical storage precedes attention-level memory", ranked.findings.first?.id == "storage-headroom")
-        check("memory attribution says measured consumers rather than proven cause", ranked.findings.first(where: { $0.id == "memory-pressure" })?.interpretation.contains("not proven causes") == true)
-        var unknown = good; unknown.memoryPressure = .unknown
-        check("unavailable OS pressure is not healthy", InsightEngine.evaluate(health: unknown, samples: [current], now: now).findings.contains { $0.id == "coverage" })
-        let high = [120.0, 60, 0].map { sample(at: now.addingTimeInterval(-$0), cpu: 85) }
-        check("sustained CPU requires continuous duration", InsightEngine.evaluate(health: good, samples: high, now: now).findings.contains { $0.id == "sustained-cpu" })
-        check("one high CPU sample does not diagnose sustained activity", !InsightEngine.evaluate(health: good, samples: [high.last!], now: now).findings.contains { $0.id == "sustained-cpu" })
-        let gap = [sample(at: now.addingTimeInterval(-200), cpu: 90), sample(at: now, cpu: 90)]
-        check("sampling gaps break a sustained-CPU claim", !InsightEngine.evaluate(health: good, samples: gap, now: now).findings.contains { $0.id == "sustained-cpu" })
-        var reset = high; reset[2].sessionID = "new-session"
-        check("monitor restarts break a sustained-CPU claim", !InsightEngine.evaluate(health: good, samples: reset, now: now).findings.contains { $0.id == "sustained-cpu" })
-        let invalid = [120.0, 60, 0].map { sample(at: now.addingTimeInterval(-$0), cpu: .infinity) }
-        check("invalid CPU percentages cannot generate a high-demand finding", !InsightEngine.evaluate(health: good, samples: invalid, now: now).findings.contains { $0.id == "sustained-cpu" })
-        let growth = [sample(at: now.addingTimeInterval(-120)), sample(at: now.addingTimeInterval(-60)), sample(at: now, rss: 3 * 1_073_741_824)]
-        check("matched app growth becomes an informational change", InsightEngine.evaluate(health: good, samples: growth, now: now).findings.contains { $0.id == "growth-fixture.app" && $0.severity == .comfortable })
-        var missing = growth; missing[0].apps = []
-        check("missing historical apps are never treated as zero RSS", !InsightEngine.evaluate(health: good, samples: missing, now: now).findings.contains { $0.id.hasPrefix("growth-") })
-        check("duplicate timestamps do not manufacture duration", InsightEngine.evaluate(health: good, samples: [current, current, current], now: now).sampleCount == 1)
-        check("future readings are excluded", InsightEngine.evaluate(health: good, samples: [sample(at: now.addingTimeInterval(300))], now: now).sampleCount == 0)
 
         check("unknown processes stay unknown", ProcessExplanation.explain(path: "/tmp/WindowServer", name: "WindowServer").role.contains("does not have"))
         check("system explanation is scoped to a system executable path", ProcessExplanation.explain(path: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer", name: "WindowServer").role.contains("Composes windows"))
         check("helper explanation identifies bundle association", ProcessExplanation.explain(path: "/Applications/Fixture.app/Contents/Frameworks/Helper", name: "Helper").role.contains("helper inside"))
         check("a runtime name is not treated as a verified project", ProcessExplanation.explain(path: "/usr/local/bin/node", name: "node").role.contains("does not establish"))
-        let entries = [PaletteEntry(id: "a", title: "Open Insights", detail: "diagnose slow Mac", icon: "", action: .navigate(.insights)),
+
+        let entries = [PaletteEntry(id: "a", title: "Overview", detail: "why is my Mac slow", icon: "", action: .navigate(.health)),
                        PaletteEntry(id: "b", title: "Stop Node server", detail: "Port 3000 /fixture/project", icon: "", action: .navigate(.projects))]
-        check("palette search supports case-insensitive multiple terms", PaletteSearch.filter(entries, query: "NODE 3000").map(\.id) == ["b"])
-        check("palette search exposes diagnosis synonyms", PaletteSearch.filter(entries, query: "slow").map(\.id) == ["a"])
-        check("palette no-match state stays empty", PaletteSearch.filter(entries, query: "missing-query").isEmpty)
+        check("search takes several words in any case", PaletteSearch.filter(entries, query: "NODE 3000").map(\.id) == ["b"])
+        check("search looks at the description too", PaletteSearch.filter(entries, query: "slow").map(\.id) == ["a"])
+        check("no match stays empty", PaletteSearch.filter(entries, query: "missing-query").isEmpty)
+        check("everyday words find a page", ["slow", "ram", "junk", "login"].allSatisfy { !PaletteSearch.filter(PaletteEntry.pages, query: $0).isEmpty })
+        check("every page can be found by its name", ViewKind.allCases.allSatisfy { page in
+            PaletteSearch.filter(PaletteEntry.pages, query: page.fullTitle).contains { if case .navigate(page) = $0.action { true } else { false } } })
 
         let ollama = Data(#"{"models":[{"name":"fixture:small","digest":"sha-test","size":4096,"size_vram":2048,"details":{"quantization_level":"Q4"}}]}"#.utf8)
         let lm = Data(#"{"models":[{"key":"fixture","display_name":"Fixture","size_bytes":999999,"loaded_instances":[{"id":"instance-1","config":{"context_length":4096}}]},{"key":"disk-only","size_bytes":100,"loaded_instances":[]}]}"#.utf8)
@@ -79,35 +41,6 @@ enum InsightsSelfCheck {
         if let model = l?.first, let body = try? LocalModelDecoder.unloadBody(model), let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
             check("LM Studio unload targets the reviewed instance", json["instance_id"] as? String == "instance-1" && json.count == 1)
         } else { check("LM Studio unload fixture decodes", false) }
-
-        func node(_ pid: pid_t, parent: pid_t, path: String = "/fixture/node", started: UInt64 = 100) -> AgentObservedProcess {
-            .init(identity: .init(pid: pid, uid: getuid(), startedSeconds: started, startedMicroseconds: 0, path: path), parentPID: parent, directory: nil)
-        }
-        func observation(_ nodes: [AgentObservedProcess], listed: Set<pid_t>? = nil, complete: Bool = true) -> AgentObservation {
-            .init(at: now, processes: nodes, listedPIDs: listed ?? Set(nodes.map { $0.identity.pid }), completeEnumeration: complete, limited: !complete, milliseconds: 1)
-        }
-        let root = node(100, parent: 1, path: "/fixture/claude", started: 50)
-        let child = node(101, parent: 100)
-        let grandchild = node(102, parent: 101, started: 110)
-        var tracker = AgentSessionTracker()
-        tracker.ingest(observation([root, child, grandchild, node(999, parent: 1)]))
-        check("agent tracking associates only observed ancestor chains", tracker.sessions.first?.children.count == 2)
-        check("children of a live agent are not leftovers", tracker.sessions.first?.leftovers.isEmpty == true)
-        tracker.ingest(observation([child, grandchild], listed: [100, 101, 102]))
-        check("unreadable but listed agent is not marked ended", tracker.sessions.first?.endedAt == nil)
-        tracker.ingest(observation([child, grandchild], complete: false))
-        check("partial enumeration cannot establish agent exit", tracker.sessions.first?.endedAt == nil)
-        tracker.ingest(observation([child, grandchild]))
-        check("verified surviving descendants become leftovers after agent exit", tracker.sessions.first?.leftovers.count == 2)
-        tracker.ingest(observation([node(101, parent: 1, started: 500)]))
-        check("PID reuse removes the old descendant rather than retargeting it", tracker.sessions.first?.leftovers.isEmpty == true)
-        var reversed = AgentSessionTracker(); reversed.ingest(observation([root, node(101, parent: 100, started: 10)]))
-        check("a parent newer than its child is not valid lineage", reversed.sessions.first?.children.isEmpty == true)
-        var orphan = AgentSessionTracker(); orphan.ingest(observation([child]))
-        check("already orphaned servers are never assigned an invented agent", orphan.sessions.isEmpty)
-        var bounded = AgentSessionTracker()
-        bounded.ingest(observation((1...100).map { node(pid_t($0 + 1000), parent: 1, path: "/fixture/codex") }))
-        check("agent sessions stay bounded", bounded.sessions.count == 64)
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fastmac-startup-baseline-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }

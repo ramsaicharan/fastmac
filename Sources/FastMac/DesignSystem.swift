@@ -35,6 +35,8 @@ enum DS {
         static let good = dynamic(light: rgb(0.13, 0.65, 0.33), dark: rgb(0.26, 0.82, 0.45))
         static let warning = dynamic(light: rgb(0.92, 0.50, 0.00), dark: rgb(1.00, 0.64, 0.20))
         static let critical = dynamic(light: rgb(0.86, 0.20, 0.18), dark: rgb(1.00, 0.38, 0.35))
+        /// The fill of a button that deletes: dark enough for white text in either appearance.
+        static let destructive = dynamic(light: rgb(0.86, 0.20, 0.18), dark: rgb(0.84, 0.24, 0.22))
         /// Translucent fills that also read correctly over vibrancy.
         static let fill = Color.primary.opacity(0.05)
         static let fillStrong = Color.primary.opacity(0.09)
@@ -59,7 +61,6 @@ enum DS {
 }
 
 extension Font {
-    static let dsLargeTitle = Font.system(size: 28, weight: .bold)
     static let dsTitle = Font.system(size: 20, weight: .semibold)
     static let dsHeadline = Font.system(size: 14, weight: .semibold)
     static let dsBody = Font.system(size: 13)

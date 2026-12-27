@@ -7,15 +7,8 @@ import AppKit
 // protected-path probe runs only after an explicit Check Access action. Merely
 // opening onboarding or Settings must not touch a protected folder.
 
-/// Full Disk Access detection.
-///
-/// Delegates to the common probe rather than maintaining a second implementation.
-/// The Boolean entry point is kept for existing explicit diagnostic checks; UI
-/// uses all three statuses and also distinguishes a check that has not been run.
+/// How the Full Disk Access answer reads in Settings, including "not checked yet".
 enum FDACheck {
-    static func hasFullDiskAccess() -> Bool { FullDiskAccess.check() == .granted }
-    static func openPrivacySettings() { FullDiskAccess.openSettings() }
-
     static func label(for status: FullDiskAccess.Status?) -> String {
         switch status {
         case .granted: "Full Disk Access appears granted"
@@ -34,123 +27,51 @@ enum FDACheck {
     }
 }
 
-// MARK: - Onboarding sheet
+// MARK: - Welcome
 
 struct OnboardingView: View {
     static let completedKey = "FastMac.OnboardingCompleted"
     static var shouldShow: Bool { !UserDefaults.standard.bool(forKey: completedKey) }
 
-    /// The host closes the sheet after the user completes onboarding.
+    /// The host closes the sheet.
     var onDismiss: () -> Void
 
-    @State private var fdaStatus: FullDiskAccess.Status?
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
-                Image(systemName: "internaldrive.fill")
-                    .font(.system(size: 28)).foregroundStyle(.blue)
-                Text("Welcome to FastMac").font(.title2).bold()
+        VStack(alignment: .leading, spacing: DS.Space.lg) {
+            HStack(spacing: DS.Space.sm) {
+                IconPlate(symbol: "waveform.path.ecg", tint: DS.Palette.accent, size: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Welcome to FastMac").font(.dsTitle)
+                    Text("It lives in your menu bar.").font(.dsBody).foregroundStyle(.secondary)
+                }
             }
-
-            Text("Keep an eye on your Mac from the menu bar. Open the dashboard to understand memory pressure, disk space and the storage used by AI tools.")
-                .font(.callout)
-
-            bullet("Lightweight checks, on your terms.",
-                  "Health monitoring reads system counters. Folder and AI storage scans run on request; application footprints are analyzed when opened.")
-            bullet("Review before cleanup.",
-                  "Choose specific items and confirm before they move to the Trash. Space is freed when you empty the Trash in Finder.")
-            bullet("Everything runs locally.",
-                  "Your files and usage stay on your Mac. There is no account, telemetry or cloud analysis.")
-
-            Text("Closing the dashboard keeps the menu bar running. Use Settings to pause monitoring or opt in to launch at login; use Quit FastMac to stop the app.")
-                .font(.caption).foregroundStyle(.secondary)
-
-            Divider()
-
-            fdaSection
-
-            Spacer(minLength: 4)
-
+            VStack(alignment: .leading, spacing: DS.Space.md) {
+                point("sparkles", "Clean in one click", "It lists files no tool can use again. You confirm once, and they are deleted for good.")
+                point("memorychip", "See what holds memory", "By project, with servers nobody is using.")
+                point("lock", "Nothing leaves this Mac", "No account and no tracking.")
+            }
             HStack {
+                Button("Full Disk Access…") { FullDiskAccess.openSettings() }
+                    .buttonStyle(DSButtonStyle(kind: .secondary))
+                    .help("Optional. Without it, a scan cannot measure protected folders such as Mail.")
                 Spacer()
-                Button("Get Started") {
-                    UserDefaults.standard.set(true, forKey: Self.completedKey)
-                    onDismiss()
-                }
-                .keyboardShortcut(.defaultAction)
+                Button("Get started") { onDismiss() }
+                    .buttonStyle(DSButtonStyle(kind: .primary)).keyboardShortcut(.defaultAction)
             }
         }
-        .padding(28)
-        .frame(width: 480)
-        .onAppear {
-            // Acknowledging presentation also covers closing the window or sheet
-            // without pressing Get Started. No permission is implied or changed.
-            UserDefaults.standard.set(true, forKey: Self.completedKey)
-        }
+        .padding(DS.Space.lg)
+        .frame(width: 440)
+        // Closing the window counts as having seen it. Nothing is turned on here.
+        .onAppear { UserDefaults.standard.set(true, forKey: Self.completedKey) }
     }
 
-    private var fdaSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle().fill(FDACheck.color(for: fdaStatus)).frame(width: 9, height: 9)
-                Text(FDACheck.label(for: fdaStatus))
-                    .font(.callout).bold()
-            }
-            Text("Full Disk Access is optional. macOS remembers your permission choices. You can continue now and review access later in Settings if a scan cannot read protected folders.")
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button(fdaStatus == nil ? "Check Access" : "Recheck Access") {
-                    fdaStatus = FullDiskAccess.check()
-                }
-                if fdaStatus != .granted {
-                    Button("Open Privacy Settings…") { FDACheck.openPrivacySettings() }
-                }
-            }
-        }
-        .padding(12)
-        .background(FDACheck.color(for: fdaStatus).opacity(0.08))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(FDACheck.color(for: fdaStatus).opacity(0.2)))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func bullet(_ title: String, _ detail: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).padding(.top, 2)
+    private func point(_ symbol: String, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: DS.Space.sm) {
+            Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(DS.Palette.accent).frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.callout).bold()
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+                Text(title).font(.dsBodyEmphasis)
+                Text(detail).font(.dsCaption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-        }
-    }
-}
-
-// MARK: - Persistent FDA banner
-//
-// A small, reusable strip other views can drop in (e.g. above the scan toolbar) so
-// the under-reporting bug stays visible after onboarding is dismissed, not just on
-// first run. Self-contained — no AppStore dependency, matching the rest of this
-// feature's views.
-
-struct FDABanner: View {
-    @State private var status: FullDiskAccess.Status?
-
-    var body: some View {
-        if status != .granted {
-            HStack(spacing: 8) {
-                Image(systemName: status == .denied ? "exclamationmark.triangle.fill" : "checkmark.shield")
-                    .foregroundStyle(FDACheck.color(for: status))
-                Text(FDACheck.label(for: status))
-                    .font(.caption)
-                Spacer()
-                Button("Privacy Settings…") { FDACheck.openPrivacySettings() }.font(.caption)
-                Button(status == nil ? "Check Access" : "Recheck") {
-                    status = FullDiskAccess.check()
-                }.font(.caption)
-            }
-            .padding(8)
-            .background(FDACheck.color(for: status).opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
         }
     }
 }

@@ -18,8 +18,6 @@ struct NetworkCounterSnapshot: Sendable, Equatable {
     var counterSource: String = "Kernel interface byte counters"
     var unavailableReason: String?
     var interfaces: [String] { counters.map(\.name).sorted() }
-    var downloadBytes: UInt64? { counters.isEmpty ? nil : counters.reduce(0) { $0 + $1.received } }
-    var uploadBytes: UInt64? { counters.isEmpty ? nil : counters.reduce(0) { $0 + $1.sent } }
 }
 
 struct NetworkRateSnapshot: Sendable, Equatable {
@@ -251,191 +249,10 @@ enum ResourceProbe {
     }
 }
 
-struct ListeningEndpoint: Sendable, Hashable, Identifiable {
-    let address: String
-    let port: Int
-    let allowsLocalhost: Bool
-    var id: String { address }
-    var localhostURL: URL? { allowsLocalhost ? URL(string: "http://localhost:\(port)") : nil }
-}
-
-struct RuntimeProjectProcess: Sendable, Identifiable {
-    let pid: pid_t
-    let runtime: String
-    let command: String
-    let directory: String?
-    let endpoints: [ListeningEndpoint]
-    let identity: ProcessIdentity?
-    var residentBytes: Int64? = nil
-    var id: pid_t { pid }
-    var canStop: Bool { identity?.uid == getuid() && pid > 1 && pid != getpid() }
-
-    func age(at: Date) -> TimeInterval? {
-        guard let identity else { return nil }
-        let started = Double(identity.startedSeconds) + Double(identity.startedMicroseconds) / 1_000_000
-        let age = at.timeIntervalSince1970 - started
-        return age >= 0 ? age : nil
-    }
-}
-
-struct RuntimeProjectGroup: Sendable, Identifiable {
-    let directory: String?
-    let processes: [RuntimeProjectProcess]
-    var id: String { directory ?? "unresolved-\(processes.first?.pid ?? 0)" }
-    var title: String { directory.map { URL(fileURLWithPath: $0).lastPathComponent }.flatMap { $0.isEmpty ? nil : $0 } ?? "Working directory unavailable" }
-    var residentCoverage: Int { processes.filter { $0.residentBytes != nil }.count }
-    /// Sum of readable process RSS only; shared framework pages can be counted twice.
-    var residentBytes: Int64? {
-        let values = processes.compactMap(\.residentBytes)
-        guard !values.isEmpty else { return nil }
-        var sum: Int64 = 0
-        for value in values {
-            let next = sum.addingReportingOverflow(value)
-            guard !next.overflow else { return nil }
-            sum = next.partialValue
-        }
-        return sum
-    }
-}
-
-struct ProjectDiscoveryResult: Sendable {
-    var at: Date = Date()
-    var groups: [RuntimeProjectGroup] = []
-    var listenerCount: Int = 0
-    var unrecognizedCount: Int = 0
-    var incomplete: Bool = false
-    var message: String = ""
-}
-
-/// Manual, bounded listening-server discovery. Reads executable identity and the
-/// kernel's working directory, never a process's arguments or environment.
-enum ProjectProbe {
-    struct ListenerRecord: Sendable {
-        let pid: pid_t
-        var command: String
-        var endpoints: [ListeningEndpoint]
-    }
-
-    static func discover() -> ProjectDiscoveryResult {
-        let command = runBounded(executable: "/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-F0pcn"], timeout: 3, byteLimit: 1_048_576)
-        var result = ProjectDiscoveryResult(incomplete: command.timedOut || command.truncated)
-        if let error = command.error {
-            result.incomplete = true
-            result.message = "Listening-server discovery unavailable: \(error)"
-            return result
-        }
-        let listeners = parseListeners(command.data)
-        result.listenerCount = listeners.count
-        var processes: [RuntimeProjectProcess] = []
-        for record in listeners.prefix(256) {
-            let identity = ProcessIdentity.capture(pid: record.pid)
-            let executable = identity.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? record.command
-            guard let runtime = runtimeName(executable) ?? runtimeName(record.command) else {
-                result.unrecognizedCount += 1
-                continue
-            }
-            let directory = identity?.uid == getuid() ? workingDirectory(pid: record.pid) : nil
-            let resident = identity?.uid == getuid() ? residentMemory(pid: record.pid) : nil
-            // The PID may exit or be reused while lsof/cwd are sampled. An unverified
-            // record remains inspectable, but is never eligible for a stop action.
-            let verified = identity.flatMap { ProcessIdentity.capture(pid: $0.pid) == $0 ? $0 : nil }
-            processes.append(RuntimeProjectProcess(pid: record.pid, runtime: runtime, command: record.command,
-                                                   directory: verified == nil ? nil : directory,
-                                                   endpoints: record.endpoints, identity: verified,
-                                                   residentBytes: verified == nil ? nil : resident))
-        }
-        if listeners.count > 256 { result.incomplete = true }
-        result.groups = group(processes)
-        if result.incomplete {
-            result.message = "Discovery reached its time or size limit. These are partial results."
-        } else if command.exitCode != 0 && command.exitCode != 1 {
-            result.incomplete = true
-            result.message = "macOS returned partial listening-server results. Some processes may be inaccessible."
-        } else {
-            result.message = "\(processes.count) recognized runtime process\(processes.count == 1 ? "" : "es") · \(result.unrecognizedCount) other listener\(result.unrecognizedCount == 1 ? "" : "s") omitted."
-        }
-        return result
-    }
-
-    static func parseListeners(_ data: Data) -> [ListenerRecord] {
-        var records: [pid_t: ListenerRecord] = [:]
-        var current: pid_t?
-        let fields = data.split(separator: 0)
-        for (index, bytes) in fields.enumerated() {
-            // A timeout/size limit may cut a field in half. Do not promote its
-            // truncated suffix into a valid-looking port number.
-            if index == fields.count - 1, data.last != 0, bytes != Data([10])[...] { continue }
-            var field = String(decoding: bytes, as: UTF8.self)
-            while field.first == "\n" { field.removeFirst() }
-            guard let prefix = field.first else { continue }
-            let value = String(field.dropFirst())
-            switch prefix {
-            case "p":
-                current = pid_t(value).flatMap { $0 > 1 ? $0 : nil }
-                if let pid = current { records[pid] = ListenerRecord(pid: pid, command: "Runtime", endpoints: []) }
-            case "c":
-                if let pid = current { records[pid]?.command = value }
-            case "n":
-                if let pid = current, let endpoint = parseEndpoint(value), records[pid]?.endpoints.contains(endpoint) == false {
-                    records[pid]?.endpoints.append(endpoint)
-                }
-            default: break
-            }
-        }
-        return records.values.filter { !$0.endpoints.isEmpty }.sorted { $0.pid < $1.pid }
-    }
-
-    static func parseEndpoint(_ raw: String) -> ListeningEndpoint? {
-        let address = raw.components(separatedBy: " (LISTEN)").first ?? raw
-        guard let separator = address.lastIndex(of: ":"), let port = Int(address[address.index(after: separator)...]), (1...65535).contains(port) else { return nil }
-        let host = String(address[..<separator])
-        let local = host == "*" || host == "0.0.0.0" || host == "[::]" || host == "[::1]" || host == "::1" || host == "localhost" || host.hasPrefix("127.")
-        return ListeningEndpoint(address: address, port: port, allowsLocalhost: local)
-    }
-
-    static func runtimeName(_ name: String) -> String? {
-        let value = name.lowercased()
-        switch value {
-        case "node", "nodejs": return "Node.js"
-        case "bun": return "Bun"
-        case "deno": return "Deno"
-        case "java": return "Java"
-        case "go": return "Go"
-        case "dotnet": return ".NET"
-        case "swift": return "Swift"
-        default:
-            for (prefix, title) in [("python", "Python"), ("ruby", "Ruby"), ("php", "PHP")] {
-                if value == prefix || (value.hasPrefix(prefix) && value.dropFirst(prefix.count).allSatisfy { $0.isNumber || $0 == "." }) { return title }
-            }
-            return nil
-        }
-    }
-
-    static func group(_ processes: [RuntimeProjectProcess]) -> [RuntimeProjectGroup] {
-        let grouped = Dictionary(grouping: processes) { $0.directory ?? "unresolved-\($0.pid)" }
-        return grouped.values.map { RuntimeProjectGroup(directory: $0.first?.directory, processes: $0.sorted { $0.pid < $1.pid }) }
-            .sorted { ($0.directory ?? "~\($0.id)") < ($1.directory ?? "~\($1.id)") }
-    }
-
-    static func workingDirectory(pid: pid_t) -> String? {
-        var info = proc_vnodepathinfo()
-        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
-        let path = withUnsafePointer(to: &info.pvi_cdir.vip_path) {
-            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
-        }
-        return path.hasPrefix("/") ? path : nil
-    }
-
-    private static func residentMemory(pid: pid_t) -> Int64? {
-        var task = proc_taskinfo()
-        let size = Int32(MemoryLayout<proc_taskinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, size) == size,
-              task.pti_resident_size <= UInt64(Int64.max) else { return nil }
-        return Int64(task.pti_resident_size)
-    }
-
-    struct CommandResult {
+/// Runs one helper program with a time limit and an output limit, and no shell. Nothing of
+/// the user's environment reaches it.
+enum BoundedCommand {
+    struct Output {
         var data = Data()
         var timedOut = false
         var truncated = false
@@ -445,7 +262,7 @@ enum ProjectProbe {
 
     /// Both pipes are drained nonblocking, so output cannot deadlock the child.
     /// The timeout terminates only this exact spawned helper, never a discovered PID.
-    static func runBounded(executable: String, arguments: [String], timeout: TimeInterval, byteLimit: Int) -> CommandResult {
+    static func run(executable: String, arguments: [String], timeout: TimeInterval, byteLimit: Int) -> Output {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: executable)
         child.arguments = arguments
@@ -453,7 +270,7 @@ enum ProjectProbe {
         child.standardInput = FileHandle.nullDevice
         let output = Pipe(), error = Pipe()
         child.standardOutput = output; child.standardError = error
-        var result = CommandResult()
+        var result = Output()
         do { try child.run() } catch {
             result.error = error.localizedDescription
             return result

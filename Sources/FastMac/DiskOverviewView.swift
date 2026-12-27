@@ -25,7 +25,7 @@ struct DiskOverviewBar: View {
             bar
             legend
         }
-        .padding(.horizontal, 14).padding(.vertical, DS.Space.sm - 2)
+        .padding(.horizontal, DS.Space.lg).padding(.vertical, DS.Space.sm - 2)
         .task { fullDiskAccess = FullDiskAccess.check() }
     }
 

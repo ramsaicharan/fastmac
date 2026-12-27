@@ -11,9 +11,9 @@ enum ConversationStorage {
             (".codex/history.jsonl", "Codex"), (".claude/projects", "Claude")
         ]
         for (relative, owner) in roots {
-            let root = home + "/" + relative
-            if path == root || path.hasPrefix(root + "/")
-                || (includingAncestors && root.hasPrefix(path + "/")) { return owner }
+            // ~/.claude may be a link into a folder of dotfiles. Both places are guarded.
+            for root in Set([home + "/" + relative, Safety.canonical(home + "/" + relative)])
+            where path == root || path.hasPrefix(root + "/") || (includingAncestors && root.hasPrefix(path + "/")) { return owner }
         }
         return nil
     }

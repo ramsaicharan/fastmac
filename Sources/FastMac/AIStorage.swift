@@ -10,7 +10,7 @@ enum AIStorageKind: String, Sendable {
         switch self {
         case .models: return "Downloaded models"
         case .runtimeCache: return "Runtime cache"
-        case .conversationHistory: return "Conversation history · review in app"
+        case .conversationHistory: return "Chats"
         case .other: return "Other data"
         }
     }
@@ -28,19 +28,19 @@ struct AIStorageSource: Identifiable, Hashable, Sendable {
     static let modelSources: [AIStorageSource] = [
         .init(id: "ollama", name: "Ollama", relativePath: ".ollama/models", kind: .models,
               layout: .ollama,
-              explanation: "Shared model blobs and manifests. Remove models through Ollama so shared files stay consistent."),
+              explanation: "Remove models in Ollama, so files they share stay intact."),
         .init(id: "huggingface", name: "Hugging Face", relativePath: ".cache/huggingface/hub",
               kind: .models, layout: .huggingFace,
-              explanation: "Downloaded repositories, including model weights. A cache path does not mean the models are disposable."),
+              explanation: "Downloaded models. Deleting one means downloading it again."),
         .init(id: "lmstudio", name: "LM Studio", relativePath: ".lmstudio/models", kind: .models,
               layout: .lmStudio,
-              explanation: "Local model repositories. Review the model you no longer use before adding it to the cleanup queue."),
+              explanation: "Downloaded models. Deleting one means downloading it again."),
         .init(id: "lmstudio-legacy", name: "LM Studio (legacy)", relativePath: ".cache/lm-studio/models",
               kind: .models, layout: .lmStudio,
-              explanation: "Models stored by older installations. Only existing repositories appear here."),
+              explanation: "Models kept by an older LM Studio."),
         .init(id: "mlx", name: "MLX", relativePath: ".cache/mlx", kind: .runtimeCache,
               layout: .mlx,
-              explanation: "MLX cache entries may include model weights. Review each item; removing weights requires a re-download, and rebuilding runtime caches may slow the next launch.")
+              explanation: "May include models, which would have to be downloaded again.")
     ]
 
     // These exact cache locations were verified against installed app bundle IDs and
@@ -485,17 +485,17 @@ struct AIStorageEngine: Sendable {
 final class AIStorageService: ObservableObject {
     @Published private(set) var report: AIStorageReport?
     @Published private(set) var isScanning = false
-    @Published private(set) var isPreparingStage = false
+    @Published private(set) var isPreparingRemoval = false
     @Published private(set) var message: String?
     private let engine: AIStorageEngine
     private var cancellation: AIStorageCancellation?
     private var task: Task<Void, Never>?
     private var generation = 0
 
-    init(home: String = NSHomeDirectory()) { engine = AIStorageEngine(home: home) }
+    init(home: String = NSHomeDirectory(), report: AIStorageReport? = nil) { engine = AIStorageEngine(home: home); self.report = report }
     // No timer and no on-appear scan. Only the scan action starts filesystem work.
     func scan() {
-        guard !isScanning, !isPreparingStage else { return }
+        guard !isScanning, !isPreparingRemoval else { return }
         generation &+= 1
         let currentGeneration = generation
         let cancellation = AIStorageCancellation()
@@ -508,33 +508,30 @@ final class AIStorageService: ObservableObject {
             await MainActor.run {
                 guard owner.generation == currentGeneration else { return }
                 if result.cancelled || cancellation.isCancelled {
-                    owner.message = owner.report == nil
-                        ? "Scan cancelled. No cleanup items were selected."
-                        : "Scan cancelled. The previous measurement was kept."
+                    owner.message = owner.report == nil ? "Stopped." : "Stopped. This is what was found last time."
                 } else {
                     owner.report = result
-                    owner.message = result.reachedLimit ? "Scan budget reached. Partial sizes are lower bounds; staging is disabled for those locations." : nil
+                    owner.message = result.reachedLimit ? "There was too much to read in the time allowed, so some sizes may be higher." : nil
                 }
                 owner.isScanning = false; owner.cancellation = nil; owner.task = nil
             }
         }
     }
     func cancel() {
-        guard (isScanning || isPreparingStage), let cancellation else { return }
-        cancellation.cancel(); message = "Cancelling scan…"
+        guard (isScanning || isPreparingRemoval), let cancellation else { return }
+        cancellation.cancel(); message = "Stopping…"
     }
 
-    /// Re-measure the selected source immediately before staging. The original inode
-    /// must still identify the chosen repository; an active download or partial read
-    /// disables the action. Only the host's existing queue handles the eventual Trash.
-    func prepareForStaging(_ item: AIStorageItem, completion: @escaping (AIStorageItem?) -> Void) {
-        guard !isScanning, !isPreparingStage,
+    /// Measures the item again right before the question to delete it. It must still be the
+    /// same folder; a running download or a partial read says no.
+    func prepareForRemoval(_ item: AIStorageItem, completion: @escaping (AIStorageItem?) -> Void) {
+        guard !isScanning, !isPreparingRemoval,
               let source = report?.sources.first(where: { $0.id == item.sourceID })?.source else {
             completion(nil); return
         }
         generation &+= 1
         let currentGeneration = generation
-        isPreparingStage = true; message = "Checking this item before staging…"
+        isPreparingRemoval = true; message = "Checking “\(item.name)”…"
         let engine = engine
         let cancellation = AIStorageCancellation()
         self.cancellation = cancellation
@@ -547,10 +544,10 @@ final class AIStorageService: ObservableObject {
             guard let owner = self else { return }
             await MainActor.run {
                 guard owner.generation == currentGeneration else { completion(nil); return }
-                owner.isPreparingStage = false; owner.cancellation = nil; owner.task = nil
+                owner.isPreparingRemoval = false; owner.cancellation = nil; owner.task = nil
                 let prepared = cancellation.isCancelled ? nil : fresh
-                owner.message = cancellation.isCancelled ? "Stage check cancelled. Nothing was added to the cleanup queue."
-                    : prepared == nil ? "This item changed, is downloading, or could not be fully read. Scan again before staging." : nil
+                owner.message = cancellation.isCancelled ? "Stopped. Nothing was deleted."
+                    : prepared == nil ? "“\(item.name)” changed, is downloading, or could not be fully read. Look again first." : nil
                 completion(prepared)
             }
         }

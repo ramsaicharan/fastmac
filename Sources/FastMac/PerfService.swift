@@ -103,10 +103,6 @@ struct SystemSnapshot: Equatable {
     var systemIdlePercent: Double = 0
     /// A valid pair of readable host tick snapshots is required for a CPU rate.
     var cpuAvailable = false
-    /// Summed from each process's pti_csw delta — a real kernel-reported number, but an
-    /// undercount of the true system-wide total: it misses threads/processes that exited
-    /// mid-interval and any switching accounted to the idle/kernel context itself.
-    var contextSwitchesPerSec: Double = 0
 
     var thermalLabel: String {
         switch thermalState {
@@ -123,7 +119,7 @@ struct SystemSnapshot: Equatable {
 
 enum PerfProbe {
     struct CPUState {
-        var perPid: [pid_t: (userSysTicks: UInt64, csw: Int32, identity: ProcessIdentity?)] = [:]
+        var perPid: [pid_t: (userSysTicks: UInt64, identity: ProcessIdentity?)] = [:]
         var hostTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
         var at = Date.distantPast
         var sampledUptime: TimeInterval = 0
@@ -164,7 +160,7 @@ enum PerfProbe {
         let cap = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard cap > 0 else {
             result.newState = CPUState(at: t0, sampledUptime: uptime)
-            result.system = systemSnapshot(cswPerSec: 0, hostTicks: nil, previous: previous)
+            result.system = systemSnapshot(hostTicks: nil, previous: previous)
             result.sweepMs = Date().timeIntervalSince(t0) * 1000
             return result
         }
@@ -173,7 +169,7 @@ enum PerfProbe {
                                  Int32(pids.count * MemoryLayout<pid_t>.size))
         guard got > 0 else {
             result.newState = CPUState(at: t0, sampledUptime: uptime)
-            result.system = systemSnapshot(cswPerSec: 0, hostTicks: nil, previous: previous)
+            result.system = systemSnapshot(hostTicks: nil, previous: previous)
             result.sweepMs = Date().timeIntervalSince(t0) * 1000
             return result
         }
@@ -185,9 +181,8 @@ enum PerfProbe {
         let hasBaseline = ActivitySamplingContinuity.elapsed(currentUptime: uptime, currentAt: t0,
             previousUptime: previous.sampledUptime, previousAt: previous.at) != nil && !previous.perPid.isEmpty
 
-        var newPerPid: [pid_t: (userSysTicks: UInt64, csw: Int32, identity: ProcessIdentity?)] = [:]
+        var newPerPid: [pid_t: (userSysTicks: UInt64, identity: ProcessIdentity?)] = [:]
         newPerPid.reserveCapacity(n)
-        var cswDeltaSum: Int64 = 0
         var samples: [PerfProcSample] = []
         samples.reserveCapacity(n)
 
@@ -221,9 +216,8 @@ enum PerfProbe {
                 cpuCores = min(Double(coreCount), max(0, deltaSeconds / elapsed))
                 cpuPercent = cpuCores * 100
                 cpuAvailable = true
-                cswDeltaSum += Int64(max(0, ti.pti_csw &- prev.csw))
             }
-            newPerPid[pid] = (userSysTicks, ti.pti_csw, identity)
+            newPerPid[pid] = (userSysTicks, identity)
 
             let len = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
             let path = len > 0 ? String(cString: pathBuf) : ""
@@ -264,7 +258,6 @@ enum PerfProbe {
         result.pidsReadable = samples.count
         result.procs = samples.sorted { $0.cpuPercent > $1.cpuPercent }
 
-        let cswPerSec = hasBaseline ? Double(cswDeltaSum) / elapsed : 0
         var hostTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
         var loadInfo = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size
@@ -281,20 +274,18 @@ enum PerfProbe {
                         loadInfo.cpu_ticks.2, loadInfo.cpu_ticks.3)
         }
 
-        result.system = systemSnapshot(cswPerSec: cswPerSec, hostTicks: hostTicks, previous: previous)
+        result.system = systemSnapshot(hostTicks: hostTicks, previous: previous)
         result.newState = CPUState(perPid: newPerPid, hostTicks: hostTicks, at: t0, sampledUptime: uptime)
         result.sweepMs = Date().timeIntervalSince(t0) * 1000
         return result
     }
 
     private static func systemSnapshot(
-        cswPerSec: Double,
         hostTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?,
         previous: CPUState
     ) -> SystemSnapshot {
         var s = SystemSnapshot()
         s.coreCount = coreCount
-        s.contextSwitchesPerSec = cswPerSec
 
         var loads = [Double](repeating: 0, count: 3)
         if getloadavg(&loads, 3) == 3 {
@@ -400,48 +391,33 @@ enum PerfProbe {
         }
     }
 
-    // MARK: honest advice
+    // MARK: Worth knowing
 
+    /// Only what the rest of the page does not show already.
     static func advisories(groups: [PerfAppGroup], system: SystemSnapshot) -> [String] {
         var out: [String] = []
 
         switch system.thermalState {
         case .critical:
-            out.append("Thermal state is \"critical\" — the machine is throttling hard; expect stutters.")
+            out.append("This Mac is very hot, so macOS slows it down a lot.")
         case .serious:
-            out.append("Thermal state is \"serious\" — the machine is throttling.")
+            out.append("This Mac is hot, so macOS slows it down.")
         case .fair:
-            out.append("Thermal state is \"fair\" — running warm; light throttling is possible.")
+            out.append("This Mac is warm, and macOS may slow it down a little.")
         case .nominal: break
         @unknown default: break
         }
         if let limit = system.speedLimitPercent, limit < 100 {
-            out.append("CPU speed is capped at \(limit)% of normal by the system (thermal or power limit).")
-        }
-
-        if system.loadAvg1 > Double(system.coreCount) * 1.5 {
-            out.append("1-minute load average (\(String(format: "%.1f", system.loadAvg1))) is well above "
-                        + "the \(system.coreCount) available cores — the CPU is oversubscribed.")
+            out.append("macOS holds the processor at \(limit)% of its speed, because of heat or power.")
         }
 
         if system.onBattery, let pct = system.batteryPercent, pct <= 20, !system.isCharging {
-            out.append("Running on battery at \(pct)% and not charging.")
+            out.append("The battery is at \(pct)% and not charging.")
         }
 
-        if groups.contains(where: { $0.count >= 8 }) {
-            out.append("App totals include waiting helpers. Select an app below to review states, CPU and memory; process count alone does not measure active work.")
-        }
-        for g in groups.sorted(by: { $0.lifetimeCPUSeconds > $1.lifetimeCPUSeconds }).prefix(40)
+        for g in groups.sorted(by: { $0.lifetimeCPUSeconds > $1.lifetimeCPUSeconds }).prefix(3)
         where g.lifetimeCPUSeconds >= 3600 {
-            out.append("\(g.name) has used \(String(format: "%.1f", g.lifetimeCPUSeconds / 3600)) hours of CPU since it started.")
-        }
-        for g in groups.prefix(5) where g.cpuAvailable && g.cpuPercent >= 25 {
-            out.append("\(g.name) is using \(String(format: "%.0f", g.cpuPercent))% CPU (100% = one core) right now.")
-        }
-
-        if system.contextSwitchesPerSec > 20_000 {
-            out.append("The system is context-switching ~\(Int(system.contextSwitchesPerSec).formatted())/sec "
-                        + "(summed across visible processes) — heavier than typical.")
+            out.append("\(g.name) has used \(String(format: "%.1f", g.lifetimeCPUSeconds / 3600)) hours of processor time since it started.")
         }
 
         return out
@@ -534,10 +510,23 @@ enum PerfActions {
         return errno != ESRCH
     }
 
+    /// Only an app, or a program running as one process, can be quit as a group.
+    ///
+    /// Command-line tools are grouped by executable, so every `node` on the Mac is a
+    /// single row: quitting it would stop every project's server and every coding agent
+    /// at once. Those are stopped one at a time, by project.
+    static func canQuit(_ group: ProcGroup) -> Bool {
+        group.signalable && !group.pids.isEmpty
+            && (group.appKey.hasSuffix(".app") || group.pids.count == 1)
+    }
+
     @MainActor
     static func terminate(group: ProcGroup) async -> (ok: Bool, message: String) {
         guard group.signalable, group.identities.count == group.pids.count, !group.identities.isEmpty else {
             return (false, "This group contains unreadable or unowned processes. Refresh before trying again.")
+        }
+        guard canQuit(group) else {
+            return (false, "\(group.name) is \(group.pids.count) separate programs. Stop the one you mean under Projects.")
         }
         for identity in group.identities {
             let check = validate(expected: identity, current: ProcessIdentity.capture(pid: identity.pid))
@@ -554,14 +543,7 @@ enum PerfActions {
         if group.appKey.hasSuffix(".app") {
             return (false, "The main app could not be verified. Open \(group.name) and quit it normally; its helpers were not stopped individually.")
         }
-        var messages: [String] = []
-        var allAccepted = true
-        for identity in group.identities {
-            let result = await terminate(identity: identity, name: "\(group.name) (pid \(identity.pid))", force: false)
-            allAccepted = allAccepted && result.ok
-            messages.append(result.message)
-        }
-        return (allAccepted, messages.joined(separator: "\n"))
+        return await terminate(identity: group.identities[0], name: group.name, force: false)
     }
 }
 

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Live counters the UI polls while a scan is in flight.
@@ -7,7 +8,6 @@ final class ScanProgress: ObservableObject, @unchecked Sendable {
     @Published var current = ""
     @Published var running = false
     @Published var elapsed: Double = 0
-    @Published var phase = ""
 
     private let lock = NSLock()
     private var rawFiles = 0
@@ -25,7 +25,7 @@ final class ScanProgress: ObservableObject, @unchecked Sendable {
     }
     func reset() {
         lock.lock(); rawFiles = 0; rawBytes = 0; rawCurrent = ""; lock.unlock()
-        files = 0; bytes = 0; current = ""; elapsed = 0; phase = ""
+        files = 0; bytes = 0; current = ""; elapsed = 0
     }
 }
 
@@ -58,9 +58,9 @@ private struct Batch {
                             files = 0; bytes = 0; dirs = 0; errors = 0; current = nil }
 }
 
-/// Parallel directory walk over raw POSIX calls.
+/// Parallel directory walk. `FolderReader` hands over names and sizes a few hundred at a time.
 ///
-/// Two decisions matter for speed:
+/// Two more decisions matter for speed:
 ///  • every directory discovered goes back on a shared work stack, so all cores stay busy
 ///    even when one subtree (say ~/Library) dwarfs the rest;
 ///  • traversal never aggregates. Sizes roll up in a single post-order pass afterwards,
@@ -190,6 +190,7 @@ final class Scanner: @unchecked Sendable {
     private func workerLoop() {
         var batch = Batch()
         var local: [FSNode] = []
+        let scratch = FolderReader.Scratch()
 
         while true {
             var node: FSNode
@@ -201,7 +202,7 @@ final class Scanner: @unchecked Sendable {
                 break
             }
 
-            scanOneLevel(node, into: &batch)
+            scanOneLevel(node, into: &batch, scratch: scratch)
             for c in node.children where c.isDir { local.append(c) }
 
             // Donate when others may be starving and we are holding plenty.
@@ -275,11 +276,12 @@ final class Scanner: @unchecked Sendable {
 
     // MARK: one directory
 
-    private func scanOneLevel(_ node: FSNode, into batch: inout Batch) {
+    private func scanOneLevel(_ node: FSNode, into batch: inout Batch, scratch: FolderReader.Scratch) {
         batch.current = node.path
-        guard let dir = opendir(node.path) else { batch.errors += 1; return }
-        defer { closedir(dir) }
-        let dfd = dirfd(dir)
+        // The folder the user picked may itself be a link (/tmp is one); nothing below it is followed.
+        let fd = node.parent == nil ? Darwin.open(node.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : FolderReader.open(node.path)
+        guard fd >= 0 else { batch.errors += 1; return }
+        defer { close(fd) }
 
         var kids: [FSNode] = []
         var ownBytes: Int64 = 0
@@ -287,60 +289,33 @@ final class Scanner: @unchecked Sendable {
         var ownShared: Int64 = 0
         var ownFiles = 0
         var newest: TimeInterval = 0
+        let prefix = node.path == "/" ? "/" : node.path + "/"
 
-        while let entPtr = readdir(dir) {
-            let ent = entPtr.pointee
-            var nameBuf = ent.d_name
-            let name = withUnsafePointer(to: &nameBuf) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(ent.d_namlen) + 1) {
-                    String(cString: $0)
-                }
-            }
-            if name == "." || name == ".." { continue }
-
-            // d_type usually answers this without a stat; only files need one.
-            let full = node.path == "/" ? "/" + name : node.path + "/" + name
-
-            if ent.d_type == UInt8(DT_DIR) {
-                if !excluded.isEmpty && excluded.contains(full) { continue }
-                let c = FSNode(name: name, path: full, isDir: true)
+        let finished = FolderReader.forEach(fd: fd, scratch: scratch) { entry in
+            if entry.kind == .link { return true }              // never follow symlinks
+            if entry.kind == .folder {
+                let full = prefix + entry.name
+                if !excluded.isEmpty && excluded.contains(full) { return true }
+                let c = FSNode(name: entry.name, path: full, isDir: true)
                 c.parent = node
                 kids.append(c)
-                continue
+                return true
             }
-            if ent.d_type == UInt8(DT_LNK) { continue }        // never follow symlinks
-
-            var st = stat()
-            guard fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                batch.errors += 1; continue
-            }
-            let mode = st.st_mode & S_IFMT
-            if mode == S_IFLNK { continue }
-            if mode == S_IFDIR {                                // d_type was DT_UNKNOWN
-                if !excluded.isEmpty && excluded.contains(full) { continue }
-                let c = FSNode(name: name, path: full, isDir: true)
-                c.parent = node
-                kids.append(c)
-                continue
-            }
-
-            let onDisk = Int64(st.st_blocks) * 512
-            let logical = Int64(st.st_size)
-            let mt = TimeInterval(st.st_mtimespec.tv_sec)
-            ownBytes += onDisk; ownLogical += logical; ownFiles += 1
-            if onDisk >= CloneSize.minimumBytes, mode == S_IFREG {
-                ownShared += onDisk - CloneSize.reclaimable(allocated: onDisk, dirfd: dfd, name: name)
+            let onDisk = entry.allocated
+            let mt = TimeInterval(entry.modified)
+            ownBytes += onDisk; ownLogical += entry.logical; ownFiles += 1
+            if onDisk >= CloneSize.minimumBytes, entry.kind == .file {
+                ownShared += onDisk - CloneSize.reclaimable(allocated: onDisk, dirfd: fd, name: entry.name)
             }
             if mt > newest { newest = mt }
-            if onDisk >= bigThreshold {
-                batch.addBig(BigFile(path: full, size: onDisk, mtime: mt))
-            }
-            if logical >= dupThreshold { batch.addDup((logical, full)) }
+            if onDisk >= bigThreshold { batch.addBig(BigFile(path: prefix + entry.name, size: onDisk, mtime: mt)) }
+            if entry.logical >= dupThreshold { batch.addDup((entry.logical, prefix + entry.name)) }
             // A single flat directory can contain millions of qualifying files.
-            // Flush bounded samples while readdir is still in progress instead of
-            // waiting for the whole directory to finish.
+            // Flush bounded samples while it is still being read.
             if batch.isHeavy { merge(&batch) }
+            return true
         }
+        if !finished { batch.errors += 1 }
 
         node.children = kids
         node.size = ownBytes          // own files only; children fold in during roll-up

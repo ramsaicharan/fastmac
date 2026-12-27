@@ -13,14 +13,16 @@ import Foundation
 //     never descends into a project, a dependency folder or a hidden folder;
 //   • inside a project it lists only the run folders' own entries (names and dates);
 //   • it measures only what it reports, and stops at its time budget.
-// It never deletes. Old runs and captures are staged through the normal cleanup review,
-// and an agent's working copy is listed for review only, since it can hold unpushed work.
+// It never deletes, and nothing it finds is called safe. A folder git ignores is a folder
+// git has no copy of, so these are listed as "check first", with the project's name.
 
 enum ProjectLeftovers {
     /// Folders that collect one dated subfolder per run.
     static let runFolderNames = ["audit", "output", "outputs", "reports", "captures", "evidence"]
     /// The newest runs stay: the last pass and the two before it are the ones people compare.
     static let keepRuns = 3
+    /// Someone who names a folder like this means to keep it.
+    static let keptOnPurpose = ["archive", "backup", "keep", "saved", "original", "baseline", "golden", "reference", "master", "final"]
     static let minimumBytes: Int64 = 50 * 1_048_576
     /// Where code usually lives, relative to the home folder.
     static let codeRoots = ["/Documents", "/Developer", "/Projects", "/Code", "/code", "/src", "/repos", "/GitHub", "/Sites"]
@@ -41,7 +43,7 @@ enum ProjectLeftovers {
         var project: String
         var bytes: Int64
         var ageDays: Int
-        /// The project's .gitignore names this folder, so removing it changes nothing in git.
+        /// The project's .gitignore names this folder, so git has no copy to bring it back from.
         var ignored: Bool
         var tool: String?
         var id: String { path }
@@ -59,6 +61,25 @@ enum ProjectLeftovers {
     }
 
     // MARK: Reading
+
+    /// Every git project in the usual code folders. Stops at a project and never looks inside.
+    static func projects(home: String = NSHomeDirectory(), roots: [String]? = nil, timeBudget: TimeInterval = 5) -> [String] {
+        let deadline = Date().addingTimeInterval(timeBudget)
+        var found: [String] = []
+        for start in roots ?? codeRoots.map({ home + $0 }) where isRealDirectory(start) {
+            var queue: [(path: String, depth: Int)] = [(start, 0)]
+            while !queue.isEmpty, Date() < deadline {
+                let (dir, depth) = queue.removeFirst()
+                if FileManager.default.fileExists(atPath: dir + "/.git") { found.append(dir); continue }
+                guard depth < maxDepth, let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+                for name in names.sorted() where !name.hasPrefix(".") && !skipNames.contains(name) {
+                    let child = dir + "/" + name
+                    if isRealDirectory(child) { queue.append((child, depth + 1)) }
+                }
+            }
+        }
+        return found
+    }
 
     static func read(home: String = NSHomeDirectory(), roots: [String]? = nil, now: Date = Date(),
                      timeBudget: TimeInterval = 15, minimumBytes: Int64 = ProjectLeftovers.minimumBytes) -> Reading {
@@ -125,7 +146,7 @@ enum ProjectLeftovers {
             let base = project + "/" + folder
             guard isRealDirectory(base), let entries = try? fm.contentsOfDirectory(atPath: base) else { continue }
             let ignored = isIgnored(folder, rules: ignoreRules)
-            let runs = entries.filter { !$0.hasPrefix(".") }.map { base + "/" + $0 }.filter(isRealDirectory)
+            let runs = entries.filter { !$0.hasPrefix(".") && !isKeptOnPurpose($0) }.map { base + "/" + $0 }.filter(isRealDirectory)
                 .sorted { modified($0) > modified($1) }
             // A film folder with a finished video is a deliverable, not a run: only its capture goes.
             for run in runs where hasFinishedVideo(run) {
@@ -185,6 +206,11 @@ enum ProjectLeftovers {
 
     static func isIgnored(_ folder: String, rules: Set<String>) -> Bool { rules.contains(folder) }
 
+    static func isKeptOnPurpose(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return keptOnPurpose.contains { lower.contains($0) }
+    }
+
     static func isRealDirectory(_ path: String) -> Bool {
         var st = stat()
         return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
@@ -203,13 +229,13 @@ enum ProjectLeftovers {
     static func detail(_ item: Item) -> String {
         switch item.kind {
         case .oldRun:
-            return "An older run in \(((item.path as NSString).deletingLastPathComponent as NSString).lastPathComponent)/ — the newest \(keepRuns) are kept. "
-                + (item.ignored ? "Git ignores this folder, so nothing in the project changes."
-                                : "This folder may be tracked in git: commit its removal afterwards.")
+            return "An older run in \(((item.path as NSString).deletingLastPathComponent as NSString).lastPathComponent)/. The newest \(keepRuns) are not listed. "
+                + (item.ignored ? "Git does not track this folder, so this is the only copy."
+                                : "Git may track this folder. If it does, commit its removal afterwards.")
         case .renderCapture:
-            return "Frames captured to make a video that is already rendered (renders/ holds the finished file). Needed again only to re-cut the video from the same takes."
+            return "Frames used to make a video that is already finished. You need them only to cut the video again."
         case .agentWorktree:
-            return "A full working copy \(item.tool ?? "an agent tool") made for one task, untouched for \(item.ageDays)d. Push its branch first: anything not pushed exists only here. Then remove it with `git worktree remove` in the main project."
+            return "A full copy of the project that \(item.tool ?? "an agent tool") made for one task, last changed \(item.ageDays) day\(item.ageDays == 1 ? "" : "s") ago. Work that was never pushed exists only here."
         }
     }
 
@@ -217,15 +243,12 @@ enum ProjectLeftovers {
         let findings = reading.items.map { item in
             CategoryFinding(
                 id: item.path,
-                title: item.kind == .agentWorktree ? "\(item.tool ?? "Agent") copy — \(item.project)/\((item.path as NSString).lastPathComponent)"
-                                                   : "\(item.project) — \((item.path as NSString).lastPathComponent)",
-                detail: detail(item), paths: [item.path], size: item.bytes,
-                tier: item.kind != .agentWorktree && item.ignored ? "safe" : "review",
-                ageDays: item.ageDays)
+                title: "\(item.project) — \((item.path as NSString).lastPathComponent)",
+                detail: detail(item), paths: [item.path], size: item.bytes, ageDays: item.ageDays)
         }
         return CategoryGroup(
-            id: "project-leftovers", name: "Project Leftovers", icon: "shippingbox",
-            explanation: "Old test and audit runs (the newest \(keepRuns) per folder stay), frame captures behind finished videos, and full working copies left by agent tools.\(reading.truncated ? " The time limit was reached, so some code folders were not looked at." : "")",
+            id: "project-leftovers", name: "Left behind in projects", icon: "folder.badge.questionmark",
+            explanation: "Old test runs, frames behind finished videos, and full project copies made by coding agents.\(reading.truncated ? " The time limit was reached, so some code folders were not looked at." : "")",
             findings: findings, unreadablePaths: [], elapsed: elapsed)
     }
 }

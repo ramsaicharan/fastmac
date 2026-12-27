@@ -20,14 +20,14 @@ body:
       label: Steps to reproduce
       placeholder: |
         1. Open the dashboard
-        2. Click Scan Mac
+        2. Click Scan whole Mac
         3. …
   - type: input
     id: version
     attributes:
       label: FastMac version
       description: FastMac menu → About FastMac
-      placeholder: "2.1.0"
+      placeholder: "3.0.0"
     validations:
       required: true
   - type: input
